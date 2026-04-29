@@ -2,6 +2,8 @@ import json
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, Optional, List
 
+from ..rl_optimizer.config import RLOptimizerConfig
+
 
 @dataclass
 class FeatureDistillationConfig:
@@ -75,6 +77,7 @@ class Configuration:
     latent_space: LatentSpaceConfig = field(default_factory=LatentSpaceConfig)
     code_generation: CodeGenerationConfig = field(default_factory=CodeGenerationConfig)
     physics: PhysicsConfig = field(default_factory=PhysicsConfig)
+    rl_optimizer: RLOptimizerConfig = field(default_factory=RLOptimizerConfig)
     
     random_seed: int = 42
     verbose: bool = True
@@ -88,6 +91,7 @@ class Configuration:
         latent_space = LatentSpaceConfig(**config_dict.get("latent_space", {}))
         code_generation = CodeGenerationConfig(**config_dict.get("code_generation", {}))
         physics = PhysicsConfig(**config_dict.get("physics", {}))
+        rl_optimizer = RLOptimizerConfig.from_dict(config_dict.get("rl_optimizer", {}))
         
         return cls(
             feature_distillation=feature_distillation,
@@ -96,6 +100,7 @@ class Configuration:
             latent_space=latent_space,
             code_generation=code_generation,
             physics=physics,
+            rl_optimizer=rl_optimizer,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")
