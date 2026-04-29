@@ -128,6 +128,38 @@ except ImportError as e:
     HAS_HQAS = False
     warnings.warn(f"HQAS module not fully available: {e}")
 
+try:
+    from ..eee_data import (
+        EEEDataManager,
+        EEEDataConfig,
+        EEEState,
+        ElectricityPriceData,
+        CarbonEmissionData,
+        ComplianceData,
+        MockEEEDataProvider,
+        ComplianceLevel,
+        EnergySource,
+    )
+    HAS_EEE_DATA = True
+except ImportError as e:
+    HAS_EEE_DATA = False
+    warnings.warn(f"EEE Data module not fully available: {e}")
+
+try:
+    from ..rl_orchestration import (
+        RLOrchestrationEnv,
+        RLOrchestrationAgent,
+        OrchestrationAction,
+        OrchestrationWeights,
+        OrchestrationResult,
+        ComputeBackend,
+        HAS_STABLE_BASELINES,
+    )
+    HAS_RL_ORCHESTRATION = True
+except ImportError as e:
+    HAS_RL_ORCHESTRATION = False
+    warnings.warn(f"RL Orchestration module not fully available: {e}")
+
 
 T = TypeVar('T')
 
@@ -213,6 +245,12 @@ class ApeironEngine:
         self.hqas_optimizer: Optional[Any] = None
         self._surrogate_initialized = False
         
+        self.eee_data_manager: Optional[Any] = None
+        self.rl_orchestration_env: Optional[Any] = None
+        self.rl_orchestration_agent: Optional[Any] = None
+        self._orchestration_weights: Optional[Any] = None
+        self._eee_initialized = False
+        
         if HAS_PINN_NSGA3:
             self.logger.info("PINN+NSGA-III modules available")
         else:
@@ -287,6 +325,64 @@ class ApeironEngine:
             self.logger.info(f"HQAS module available (using {circuit_type.value} circuits)")
         else:
             self.logger.info("HQAS module not enabled or not available")
+        
+        if HAS_EEE_DATA and self.config.eee_data.enable_monitoring:
+            provider_type_map = {
+                "mock": "mock",
+                "api": "api",
+            }
+            provider_type = provider_type_map.get(
+                self.config.eee_data.provider_type,
+                "mock"
+            )
+            
+            self.eee_data_manager = EEEDataManager(
+                region=self.config.eee_data.region,
+                update_interval_ms=self.config.eee_data.update_interval_ms,
+                logger=self.logger,
+            )
+            
+            self._orchestration_weights = OrchestrationWeights(
+                economic_weight=self.config.rl_orchestration.economic_weight,
+                environmental_weight=self.config.rl_orchestration.environmental_weight,
+                compliance_weight=self.config.rl_orchestration.compliance_weight,
+                efficiency_weight=self.config.rl_orchestration.efficiency_weight,
+                learning_rate=self.config.rl_orchestration.weight_learning_rate,
+                momentum=self.config.rl_orchestration.weight_momentum,
+            )
+            
+            self.logger.info(f"EEE Data module available (region: {self.config.eee_data.region})")
+        else:
+            self.logger.info("EEE Data module not enabled or not available")
+        
+        if HAS_RL_ORCHESTRATION and self.config.rl_orchestration.enabled:
+            if self.eee_data_manager:
+                self.rl_orchestration_env = RLOrchestrationEnv(
+                    eee_data_manager=self.eee_data_manager,
+                    region=self.config.eee_data.region,
+                    weights=self._orchestration_weights,
+                    max_steps_per_episode=self.config.rl_orchestration.max_steps_per_episode,
+                    logger=self.logger,
+                )
+                
+                self.rl_orchestration_agent = RLOrchestrationAgent(
+                    env=self.rl_orchestration_env,
+                    algorithm=self.config.rl_orchestration.algorithm,
+                    learning_rate=self.config.rl_orchestration.learning_rate,
+                    batch_size=self.config.rl_orchestration.batch_size,
+                    n_epochs=self.config.rl_orchestration.n_epochs,
+                    gamma=self.config.rl_orchestration.gamma,
+                    gae_lambda=self.config.rl_orchestration.gae_lambda,
+                    clip_range=self.config.rl_orchestration.clip_range,
+                    verbose=self.config.rl_orchestration.verbose,
+                    logger=self.logger,
+                )
+                
+                self.logger.info(f"RL Orchestration module available (algorithm: {self.config.rl_orchestration.algorithm})")
+            else:
+                self.logger.warning("RL Orchestration requires EEE Data module")
+        else:
+            self.logger.info("RL Orchestration module not enabled or not available")
         
         self.logger.info("All components initialized successfully")
     
@@ -2125,3 +2221,526 @@ class ApeironEngine:
         if not self.hqas_optimizer:
             return {}
         return self.hqas_optimizer.get_statistics()
+    
+    # =========================================================================
+    # EEE数据 (经济-环境-效能) 方法
+    # =========================================================================
+    
+    def get_current_eee_state(self) -> Optional[Any]:
+        """
+        获取当前的经济-环境-效能状态。
+        
+        这是"全生命周期成本最优"决策的基础数据：
+        - 经济维度：实时电价、峰谷时段
+        - 环境维度：碳排放因子、可再生能源占比
+        - 合规维度：数据敏感度、合规要求
+        """
+        if not self.eee_data_manager:
+            return None
+        
+        return self.eee_data_manager.get_current_state()
+    
+    def get_electricity_price(self) -> Optional[Dict[str, Any]]:
+        """
+        获取当前电价信息（长春当地实时电价）。
+        
+        经济维度的核心数据：
+        - 当前电价 (yuan/kWh)
+        - 是否为峰时电价
+        - 未来1小时/24小时电价预测
+        """
+        state = self.get_current_eee_state()
+        if state is None or state.electricity is None:
+            return None
+        
+        elec = state.electricity
+        return {
+            'price_per_kwh': elec.price_per_kwh,
+            'price_std': elec.price_per_kwh_std,
+            'is_peak_hour': elec.is_peak_hour,
+            'peak_multiplier': elec.peak_price_multiplier,
+            'forecast_1h': elec.forecast_1h,
+            'forecast_24h': elec.forecast_24h,
+            'region': elec.grid_region,
+        }
+    
+    def get_carbon_emission_info(self) -> Optional[Dict[str, Any]]:
+        """
+        获取碳排放信息。
+        
+        环境维度的核心数据：
+        - 碳排放强度 (g CO2/kWh)
+        - 能源结构
+        - 可再生能源占比
+        - 碳税成本
+        """
+        state = self.get_current_eee_state()
+        if state is None or state.carbon is None:
+            return None
+        
+        carbon = state.carbon
+        
+        energy_mix_dict = {}
+        for source, ratio in carbon.energy_source_mix.items():
+            energy_mix_dict[source.value] = ratio
+        
+        return {
+            'carbon_intensity_g_per_kwh': carbon.carbon_intensity_g_per_kwh,
+            'energy_source_mix': energy_mix_dict,
+            'renewable_energy_ratio': carbon.renewable_energy_ratio,
+            'carbon_tax_per_ton': carbon.carbon_tax_per_ton,
+            'region': carbon.region,
+        }
+    
+    def get_compliance_info(self) -> Optional[Dict[str, Any]]:
+        """
+        获取合规性信息。
+        
+        合规维度的核心数据：
+        - 数据敏感度等级
+        - 合规要求等级
+        - 数据传输限制
+        - 合规成本因子
+        """
+        state = self.get_current_eee_state()
+        if state is None or state.compliance is None:
+            return None
+        
+        comp = state.compliance
+        return {
+            'data_sensitivity_level': comp.data_sensitivity_level.value,
+            'compliance_requirement_level': comp.compliance_requirement_level.value,
+            'cross_border_transfer_allowed': comp.cross_border_transfer_allowed,
+            'data_residency_required': comp.data_residency_required,
+            'privacy_impact_score': comp.privacy_impact_score,
+            'regulatory_constraints': comp.regulatory_constraints,
+            'compliance_cost_factor': comp.estimated_compliance_cost_factor,
+        }
+    
+    def calculate_estimated_cost(
+        self,
+        runtime_seconds: float,
+        power_watts: float = 200.0,
+        data_transfer_gb: float = 0.1,
+    ) -> Optional[Dict[str, float]]:
+        """
+        计算任务的估计全生命周期成本。
+        
+        这是"算得划不划算"决策的核心计算：
+        
+        总成本 = 经济成本 + 环境成本 + 合规成本
+        
+        经济成本 = 电价 × 能耗
+        环境成本 = 碳排放强度 × 碳税 × 能耗
+        合规成本 = (基础成本 × 合规成本因子) - 基础成本
+        
+        Args:
+            runtime_seconds: 任务运行时间（秒）
+            power_watts: 功率（瓦）
+            data_transfer_gb: 数据传输量（GB）
+            
+        Returns:
+            成本分解字典，包括：
+            - total_cost: 总成本
+            - electricity_cost: 电费
+            - carbon_cost: 碳排放成本
+            - compliance_cost: 合规成本
+            - energy_consumption_kwh: 能耗（kWh）
+        """
+        if not self.eee_data_manager:
+            return None
+        
+        return self.eee_data_manager.calculate_cost_estimate(
+            runtime_seconds=runtime_seconds,
+            power_watts=power_watts,
+            data_transfer_gb=data_transfer_gb,
+        )
+    
+    def get_eee_statistics(self) -> Dict[str, Any]:
+        """获取EEE数据模块统计信息。"""
+        if not self.eee_data_manager:
+            return {}
+        
+        return self.eee_data_manager.get_statistics()
+    
+    # =========================================================================
+    # RL编排 (强化学习算力编排) 方法
+    # =========================================================================
+    
+    def train_orchestration_agent(
+        self,
+        total_timesteps: int = 10000,
+        progress_bar: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        训练强化学习编排代理。
+        
+        这是"全生命周期成本最优"的核心学习过程：
+        
+        状态空间 (State Space):
+        - 经济特征：电价、峰谷、预测
+        - 环境特征：碳排放强度、绿电占比、碳税
+        - 合规特征：数据敏感度、合规成本
+        - 效能特征：硬件状态、加速比预测
+        - 问题特征：问题规模、复杂度
+        
+        动作空间 (Action Space):
+        - 0: 仅经典CPU执行
+        - 1: 仅量子协处理器执行
+        - 2: 经典+量子混合执行
+        - 3: 延迟执行（等待电价下降）
+        
+        奖励函数 (Reward Function):
+        - 负向奖励：经济成本、环境成本、合规成本
+        - 正向奖励：效能（速度）、成功完成、SLA满足
+        
+        动态权重调整：
+        - 根据实时数据动态调整各维度权重
+        - 电价高 → 经济权重增加
+        - 碳排放高 → 环境权重增加
+        - 数据敏感 → 合规权重增加
+        
+        Args:
+            total_timesteps: 总训练步数
+            progress_bar: 是否显示进度条
+            
+        Returns:
+            训练结果字典
+        """
+        if not HAS_RL_ORCHESTRATION or not self.rl_orchestration_agent:
+            self.logger.warning(
+                "RL Orchestration not available. "
+                "Install stable-baselines3 for full RL capability."
+            )
+            return {
+                'status': 'not_available',
+                'reason': 'stable_baselines3 not installed or RL module not initialized',
+            }
+        
+        try:
+            result = self.rl_orchestration_agent.train(
+                total_timesteps=total_timesteps,
+                progress_bar=progress_bar,
+            )
+            
+            self.logger.info(f"Orchestration agent training completed: {result}")
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"Failed to train orchestration agent: {e}", exc_info=True)
+            return {
+                'status': 'error',
+                'error': str(e),
+            }
+    
+    def orchestrate_task(
+        self,
+        num_variables: int,
+        num_objectives: int = 1,
+        num_constraints: int = 0,
+        problem_complexity: float = 0.5,
+        expected_runtime_classical_ms: Optional[float] = None,
+        expected_runtime_quantum_ms: Optional[float] = None,
+        use_rl: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        对任务进行智能算力编排决策。
+        
+        这是从"加速比预测"到"全生命周期成本最优"的战略升级的核心方法：
+        
+        原方法（仅加速比预测）：
+            if num_variables > threshold:
+                量子执行
+            else:
+                经典执行
+        
+        新方法（全生命周期成本最优）：
+            1. 收集EEE状态：
+               - 经济：当前电价（是峰时吗？）
+               - 环境：碳排放强度（高碳排放时段？）
+               - 合规：数据敏感度（是否需要数据驻留？）
+            
+            2. RL代理预测最优动作：
+               - 状态 = [电价, 碳排放, 合规性, 硬件状态, 问题特征]
+               - 动作 = RL代理.predict(状态)
+            
+            3. 决策逻辑：
+               - 动作0 (经典): 电价高但量子也不划算
+               - 动作1 (量子): 量子净收益 > 经典净收益
+               - 动作2 (混合): 部分卸载到量子
+               - 动作3 (延迟): 当前电价太高，等待谷时
+            
+            4. 成本-收益分析：
+               经典成本 = 经典时间 × 功耗 × 电价 + 碳税 + 合规成本
+               量子成本 = 量子时间 × 功耗 × 电价 + 碳税 + 合规成本 + 通信开销
+               净收益 = 经典成本 - 量子成本（如果量子更快）
+        
+        Args:
+            num_variables: 变量数量
+            num_objectives: 目标数量
+            num_constraints: 约束数量
+            problem_complexity: 问题复杂度 (0-1)
+            expected_runtime_classical_ms: 预期经典运行时间
+            expected_runtime_quantum_ms: 预期量子运行时间
+            use_rl: 是否使用RL代理（False使用启发式）
+            
+        Returns:
+            编排决策字典，包含：
+            - selected_backend: 选择的后端
+            - action: 动作编号
+            - action_source: 决策来源 ('rl_model', 'heuristic')
+            - cost_estimate: 成本估计
+            - eee_state: 决策时的EEE状态
+            - weights: 决策使用的权重
+        """
+        eee_state = self.get_current_eee_state()
+        
+        if expected_runtime_classical_ms is None:
+            expected_runtime_classical_ms = float(num_variables * 100)
+        if expected_runtime_quantum_ms is None:
+            expected_runtime_quantum_ms = float(num_variables * 10)
+        
+        task_info = {
+            'num_variables': num_variables,
+            'num_objectives': num_objectives,
+            'num_constraints': num_constraints,
+            'problem_complexity': problem_complexity,
+            'expected_runtime_classical_ms': expected_runtime_classical_ms,
+            'expected_runtime_quantum_ms': expected_runtime_quantum_ms,
+        }
+        
+        if use_rl and HAS_RL_ORCHESTRATION and self.rl_orchestration_agent:
+            if self.rl_orchestration_env:
+                self.rl_orchestration_env._task_queue = [task_info]
+                
+                observation, _ = self.rl_orchestration_env.reset()
+                
+                action, info = self.rl_orchestration_agent.predict(
+                    observation,
+                    deterministic=True,
+                )
+                
+                orchestration_action = OrchestrationAction.from_discrete(action)
+                
+                self.logger.info(
+                    f"RL Orchestration decision: action={action} ({orchestration_action.backend.value}), "
+                    f"source={info.get('source', 'unknown')}"
+                )
+                
+                return self._build_orchestration_result(
+                    orchestration_action=orchestration_action,
+                    action_source=info.get('source', 'rl_model'),
+                    task_info=task_info,
+                    eee_state=eee_state,
+                )
+        
+        self.logger.info("Using heuristic orchestration (RL not available or disabled)")
+        
+        orchestration_action = self._heuristic_orchestration(
+            num_variables=num_variables,
+            eee_state=eee_state,
+        )
+        
+        return self._build_orchestration_result(
+            orchestration_action=orchestration_action,
+            action_source='heuristic',
+            task_info=task_info,
+            eee_state=eee_state,
+        )
+    
+    def _heuristic_orchestration(
+        self,
+        num_variables: int,
+        eee_state: Optional[Any],
+    ) -> OrchestrationAction:
+        """
+        启发式编排决策（作为RL的后备方案）。
+        
+        决策逻辑：
+        1. 如果电价 > 阈值且非紧急任务 → 延迟执行
+        2. 如果碳排放强度高 → 优先使用绿电时段或经典（如果量子功耗高）
+        3. 如果数据敏感度高 → 优先使用经典（数据驻留要求）
+        4. 如果问题规模大 → 考虑量子（如果净收益为正）
+        """
+        if eee_state is None:
+            if num_variables > 20:
+                return OrchestrationAction(backend=ComputeBackend.QUANTUM_ONLY)
+            else:
+                return OrchestrationAction(backend=ComputeBackend.CLASSICAL_ONLY)
+        
+        should_delay = False
+        
+        if eee_state.electricity:
+            elec = eee_state.electricity
+            if elec.is_peak_hour and elec.price_per_kwh > 0.7:
+                should_delay = True
+        
+        if eee_state.carbon:
+            carbon = eee_state.carbon
+            if carbon.carbon_intensity_g_per_kwh > 600:
+                if carbon.renewable_energy_ratio < 0.2:
+                    should_delay = True
+        
+        quantum_beneficial = num_variables > 30
+        
+        if eee_state.compliance:
+            comp = eee_state.compliance
+            sensitivity = comp.data_sensitivity_level
+            if sensitivity in [ComplianceLevel.HIGH, ComplianceLevel.CRITICAL]:
+                quantum_beneficial = False
+        
+        if should_delay and num_variables < 50:
+            return OrchestrationAction(backend=ComputeBackend.DELAY_EXECUTION)
+        
+        if quantum_beneficial:
+            if num_variables > 100:
+                return OrchestrationAction(backend=ComputeBackend.HYBRID)
+            else:
+                return OrchestrationAction(backend=ComputeBackend.QUANTUM_ONLY)
+        else:
+            return OrchestrationAction(backend=ComputeBackend.CLASSICAL_ONLY)
+    
+    def _build_orchestration_result(
+        self,
+        orchestration_action: OrchestrationAction,
+        action_source: str,
+        task_info: Dict[str, Any],
+        eee_state: Optional[Any],
+    ) -> Dict[str, Any]:
+        """构建编排决策结果。"""
+        num_vars = task_info.get('num_variables', 0)
+        
+        runtime_map = {
+            ComputeBackend.CLASSICAL_ONLY: num_vars * 0.1,
+            ComputeBackend.QUANTUM_ONLY: num_vars * 0.05,
+            ComputeBackend.HYBRID: num_vars * 0.03,
+            ComputeBackend.DELAY_EXECUTION: num_vars * 0.01,
+        }
+        
+        runtime_seconds = runtime_map.get(orchestration_action.backend, num_vars * 0.1)
+        
+        power_map = {
+            ComputeBackend.CLASSICAL_ONLY: 100.0,
+            ComputeBackend.QUANTUM_ONLY: 500.0,
+            ComputeBackend.HYBRID: 300.0,
+            ComputeBackend.DELAY_EXECUTION: 50.0,
+        }
+        
+        power_watts = power_map.get(orchestration_action.backend, 100.0)
+        
+        cost_estimate = self.calculate_estimated_cost(
+            runtime_seconds=runtime_seconds,
+            power_watts=power_watts,
+        )
+        
+        weights = None
+        if self._orchestration_weights:
+            weights = self._orchestration_weights.to_dict()
+        
+        return {
+            'selected_backend': orchestration_action.backend.value,
+            'action': orchestration_action.to_discrete(),
+            'action_source': action_source,
+            'backend_details': {
+                'CLASSICAL_ONLY': '仅经典CPU执行 - 数据驻留、低功耗',
+                'QUANTUM_ONLY': '仅量子协处理器 - 高维加速',
+                'HYBRID': '经典+量子混合 - 分段优化',
+                'DELAY_EXECUTION': '延迟执行 - 等待电价/碳排放下降',
+            }.get(orchestration_action.backend.value, 'Unknown'),
+            'cost_estimate': cost_estimate,
+            'task_info': task_info,
+            'weights': weights,
+            'recommendation': self._get_recommendation(
+                orchestration_action.backend,
+                eee_state,
+                cost_estimate,
+            ),
+        }
+    
+    def _get_recommendation(
+        self,
+        backend: ComputeBackend,
+        eee_state: Optional[Any],
+        cost_estimate: Optional[Dict[str, float]],
+    ) -> str:
+        """生成人类可读的推荐说明。"""
+        base_recommendation = {
+            ComputeBackend.CLASSICAL_ONLY: "推荐使用经典CPU执行。",
+            ComputeBackend.QUANTUM_ONLY: "推荐使用量子协处理器加速。",
+            ComputeBackend.HYBRID: "推荐使用经典+量子混合执行。",
+            ComputeBackend.DELAY_EXECUTION: "建议延迟执行，等待更优的电价和碳排放条件。",
+        }.get(backend, "未知决策")
+        
+        details = []
+        
+        if eee_state:
+            if eee_state.electricity:
+                elec = eee_state.electricity
+                peak_text = "（峰时电价）" if elec.is_peak_hour else "（谷时电价）"
+                details.append(f"当前电价: {elec.price_per_kwh:.3f} 元/kWh {peak_text}")
+            
+            if eee_state.carbon:
+                carbon = eee_state.carbon
+                details.append(f"碳排放强度: {carbon.carbon_intensity_g_per_kwh:.0f} g CO2/kWh")
+                details.append(f"可再生能源占比: {carbon.renewable_energy_ratio:.1%}")
+            
+            if eee_state.compliance:
+                comp = eee_state.compliance
+                details.append(f"数据敏感度: {comp.data_sensitivity_level.value}")
+        
+        if cost_estimate:
+            total = cost_estimate.get('total_cost', 0)
+            details.append(f"估计总成本: {total:.4f} 元")
+        
+        if details:
+            return base_recommendation + "\n  " + "\n  ".join(details)
+        
+        return base_recommendation
+    
+    def get_orchestration_weights(self) -> Optional[Dict[str, float]]:
+        """获取当前编排权重（经济-环境-效能-合规）。"""
+        if self._orchestration_weights:
+            return self._orchestration_weights.to_dict()
+        return None
+    
+    def update_orchestration_weights(
+        self,
+        economic_weight: Optional[float] = None,
+        environmental_weight: Optional[float] = None,
+        compliance_weight: Optional[float] = None,
+        efficiency_weight: Optional[float] = None,
+    ):
+        """手动更新编排权重。"""
+        if self._orchestration_weights is None:
+            self._orchestration_weights = OrchestrationWeights()
+        
+        if economic_weight is not None:
+            self._orchestration_weights.economic_weight = economic_weight
+        if environmental_weight is not None:
+            self._orchestration_weights.environmental_weight = environmental_weight
+        if compliance_weight is not None:
+            self._orchestration_weights.compliance_weight = compliance_weight
+        if efficiency_weight is not None:
+            self._orchestration_weights.efficiency_weight = efficiency_weight
+        
+        self._orchestration_weights.normalize()
+        
+        self.logger.info(f"Updated orchestration weights: {self._orchestration_weights.to_dict()}")
+    
+    def get_rl_orchestration_statistics(self) -> Dict[str, Any]:
+        """获取RL编排模块统计信息。"""
+        stats = {
+            'has_rl_orchestration': HAS_RL_ORCHESTRATION,
+            'has_agent': self.rl_orchestration_agent is not None,
+            'has_env': self.rl_orchestration_env is not None,
+            'has_eee_data': self.eee_data_manager is not None,
+        }
+        
+        if self.rl_orchestration_env:
+            env_stats = self.rl_orchestration_env.get_statistics()
+            stats['env_statistics'] = env_stats
+        
+        if self._orchestration_weights:
+            stats['weights'] = self._orchestration_weights.to_dict()
+        
+        return stats

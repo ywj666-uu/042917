@@ -20,6 +20,59 @@ except ImportError:
 
 
 @dataclass
+class EEEDataConfig:
+    region: str = "changchun"
+    provider_type: str = "mock"
+    
+    update_interval_ms: float = 5000.0
+    enable_monitoring: bool = True
+    
+    base_electricity_price: float = 0.45
+    peak_price_multiplier: float = 2.0
+    
+    base_carbon_intensity: float = 480.0
+    carbon_tax_per_ton: float = 50.0
+    
+    default_compliance_level: str = "medium"
+    
+    max_history_size: int = 10000
+    logging_enabled: bool = True
+
+
+@dataclass
+class RLOrchestrationConfig:
+    enabled: bool = True
+    
+    algorithm: str = "PPO"
+    learning_rate: float = 3e-4
+    batch_size: int = 64
+    n_epochs: int = 10
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_range: float = 0.2
+    
+    total_timesteps: int = 10000
+    max_steps_per_episode: int = 100
+    
+    economic_weight: float = 0.35
+    environmental_weight: float = 0.25
+    compliance_weight: float = 0.20
+    efficiency_weight: float = 0.20
+    
+    enable_dynamic_weight_adjustment: bool = True
+    weight_learning_rate: float = 0.01
+    weight_momentum: float = 0.9
+    
+    use_heuristic_fallback: bool = True
+    
+    auto_save_path: Optional[str] = None
+    auto_load_path: Optional[str] = None
+    
+    logging_enabled: bool = True
+    verbose: int = 1
+
+
+@dataclass
 class SurrogateModelConfig:
     use_torch: bool = True
     
@@ -240,6 +293,9 @@ class Configuration:
     surrogate_model: SurrogateModelConfig = field(default_factory=SurrogateModelConfig)
     hqas: HQASConfig = field(default_factory=HQASConfig)
     
+    eee_data: EEEDataConfig = field(default_factory=EEEDataConfig)
+    rl_orchestration: RLOrchestrationConfig = field(default_factory=RLOrchestrationConfig)
+    
     random_seed: int = 42
     verbose: bool = True
     log_level: str = "INFO"
@@ -282,6 +338,9 @@ class Configuration:
         surrogate_model = SurrogateModelConfig(**config_dict.get("surrogate_model", {}))
         hqas = HQASConfig(**config_dict.get("hqas", {}))
         
+        eee_data = EEEDataConfig(**config_dict.get("eee_data", {}))
+        rl_orchestration = RLOrchestrationConfig(**config_dict.get("rl_orchestration", {}))
+        
         return cls(
             feature_distillation=feature_distillation,
             topology=topology,
@@ -298,6 +357,8 @@ class Configuration:
             quantum_acceleration=quantum_acceleration,
             surrogate_model=surrogate_model,
             hqas=hqas,
+            eee_data=eee_data,
+            rl_orchestration=rl_orchestration,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")

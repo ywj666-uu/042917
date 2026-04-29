@@ -7,6 +7,8 @@ from .core.config import (
     QuantumAccelerationConfig,
     SurrogateModelConfig,
     HQASConfig,
+    EEEDataConfig,
+    RLOrchestrationConfig,
 )
 
 from .rl_optimizer.engine import RLOptimizationEngine, ActiveSolver, RLSolution, TrainingStats
@@ -208,6 +210,36 @@ try:
 except ImportError:
     HAS_HQAS = False
 
+try:
+    from .eee_data import (
+        EEEDataManager,
+        EEEDataConfig as EEEDataModuleConfig,
+        EEEState,
+        ElectricityPriceData,
+        CarbonEmissionData,
+        ComplianceData,
+        MockEEEDataProvider,
+        ComplianceLevel,
+        EnergySource,
+    )
+    HAS_EEE_DATA = True
+except ImportError:
+    HAS_EEE_DATA = False
+
+try:
+    from .rl_orchestration import (
+        RLOrchestrationEnv,
+        RLOrchestrationAgent,
+        OrchestrationAction,
+        OrchestrationWeights,
+        OrchestrationResult,
+        ComputeBackend,
+        HAS_STABLE_BASELINES,
+    )
+    HAS_RL_ORCHESTRATION = True
+except ImportError:
+    HAS_RL_ORCHESTRATION = False
+
 __all__ = [
     'ApeironEngine',
     'Configuration',
@@ -217,6 +249,8 @@ __all__ = [
     'QuantumAccelerationConfig',
     'SurrogateModelConfig',
     'HQASConfig',
+    'EEEDataConfig',
+    'RLOrchestrationConfig',
     'ExecutionResult',
     'RLOptimizationEngine',
     'ActiveSolver',
@@ -386,4 +420,28 @@ if HAS_HQAS:
         'VariationDistribution',
     ])
 
-__version__ = '1.3.0'
+if HAS_EEE_DATA:
+    __all__.extend([
+        'EEEDataManager',
+        'EEEDataConfig',
+        'EEEState',
+        'ElectricityPriceData',
+        'CarbonEmissionData',
+        'ComplianceData',
+        'MockEEEDataProvider',
+        'ComplianceLevel',
+        'EnergySource',
+    ])
+
+if HAS_RL_ORCHESTRATION:
+    __all__.extend([
+        'RLOrchestrationEnv',
+        'RLOrchestrationAgent',
+        'OrchestrationAction',
+        'OrchestrationWeights',
+        'OrchestrationResult',
+        'ComputeBackend',
+        'HAS_STABLE_BASELINES',
+    ])
+
+__version__ = '1.4.0'
