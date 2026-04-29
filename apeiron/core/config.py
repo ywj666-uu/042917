@@ -84,6 +84,90 @@ class PhysicsConfig:
 
 
 @dataclass
+class DigitalTwinConfig:
+    data_buffer_size: int = 1000
+    update_interval_ms: float = 100.0
+    enable_anomaly_detection: bool = True
+    enable_automatic_calibration: bool = True
+    anomaly_threshold_std: float = 3.0
+    max_missing_readings: int = 5
+    model_correction_factor: float = 0.1
+    wear_estimation_enabled: bool = True
+    temperature_compensation_enabled: bool = True
+    reference_temperature: float = 25.0
+    logging_enabled: bool = True
+    persist_to_disk: bool = False
+    persistence_path: str = "./digital_twin_data"
+    
+    mqtt_broker: Optional[str] = None
+    mqtt_port: int = 1883
+    mqtt_topic: str = "apeiron/sensors/#"
+    mqtt_username: Optional[str] = None
+    mqtt_password: Optional[str] = None
+    
+    websocket_url: Optional[str] = None
+
+
+@dataclass
+class CausalReasoningConfig:
+    llm_provider: str = "mock"
+    openai_model: str = "gpt-4-turbo-preview"
+    anthropic_model: str = "claude-3-opus-20240229"
+    local_model_path: str = ""
+    
+    openai_api_key: Optional[str] = None
+    anthropic_api_key: Optional[str] = None
+    
+    enable_auto_intervention: bool = True
+    intervention_threshold: float = 0.7
+    max_interventions_per_iteration: int = 3
+    max_constraints_per_problem: int = 10
+    
+    enable_causal_graph_learning: bool = True
+    causal_graph_update_frequency: int = 10
+    
+    enable_knowledge_graph: bool = True
+    knowledge_graph_persist: bool = False
+    
+    max_history_length: int = 100
+    temperature: float = 0.7
+    max_tokens: int = 4096
+    
+    logging_enabled: bool = True
+
+
+@dataclass
+class QuantumAccelerationConfig:
+    backend: str = "simulator"
+    offload_strategy: str = "auto"
+    
+    dimension_threshold: int = 10
+    population_threshold: int = 100
+    
+    qiskit_backend_name: str = "aer_simulator"
+    ibm_token: Optional[str] = None
+    
+    num_qubits_default: int = 8
+    num_layers_default: int = 3
+    max_iterations_qaoa: int = 100
+    max_iterations_vqe: int = 200
+    
+    enable_quantum_mutation: bool = True
+    quantum_mutation_probability: float = 0.3
+    enable_quantum_selection: bool = True
+    quantum_selection_ratio: float = 0.2
+    
+    enable_adaptive_tuning: bool = True
+    learning_rate_quantum: float = 0.01
+    
+    logging_enabled: bool = True
+    profile_execution: bool = True
+    persist_results: bool = False
+    
+    enabled: bool = True
+
+
+@dataclass
 class Configuration:
     feature_distillation: FeatureDistillationConfig = field(default_factory=FeatureDistillationConfig)
     topology: TopologyConfig = field(default_factory=TopologyConfig)
@@ -96,6 +180,10 @@ class Configuration:
     pinn_config: Any = None
     nsga3_config: Any = None
     fused_config: Any = None
+    
+    digital_twin: DigitalTwinConfig = field(default_factory=DigitalTwinConfig)
+    causal_reasoning: CausalReasoningConfig = field(default_factory=CausalReasoningConfig)
+    quantum_acceleration: QuantumAccelerationConfig = field(default_factory=QuantumAccelerationConfig)
     
     random_seed: int = 42
     verbose: bool = True
@@ -132,6 +220,10 @@ class Configuration:
         nsga3_config = config_dict.get("nsga3_config")
         fused_config = config_dict.get("fused_config")
         
+        digital_twin = DigitalTwinConfig(**config_dict.get("digital_twin", {}))
+        causal_reasoning = CausalReasoningConfig(**config_dict.get("causal_reasoning", {}))
+        quantum_acceleration = QuantumAccelerationConfig(**config_dict.get("quantum_acceleration", {}))
+        
         return cls(
             feature_distillation=feature_distillation,
             topology=topology,
@@ -143,6 +235,9 @@ class Configuration:
             pinn_config=pinn_config,
             nsga3_config=nsga3_config,
             fused_config=fused_config,
+            digital_twin=digital_twin,
+            causal_reasoning=causal_reasoning,
+            quantum_acceleration=quantum_acceleration,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")
@@ -170,4 +265,6 @@ class Configuration:
             raise ValueError("Number of qubits must be positive")
         if self.latent_space.dimension <= 0:
             raise ValueError("Latent space dimension must be positive")
+        if self.quantum_acceleration.dimension_threshold < 2:
+            raise ValueError("Quantum acceleration dimension threshold must be at least 2")
         return True

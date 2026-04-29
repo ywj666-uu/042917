@@ -46,6 +46,56 @@ except ImportError as e:
     HAS_PINN_NSGA3 = False
     warnings.warn(f"PINN/NSGA-III modules not fully available: {e}")
 
+try:
+    from ..digital_twin import (
+        DigitalTwinManager,
+        DigitalTwinConfig,
+        TwinState,
+        SensorReading,
+        DataQuality,
+        SensorType,
+        MQTTDataAdapter,
+        WebSocketDataAdapter,
+        CSVFileAdapter,
+        MockSensorAdapter,
+    )
+    HAS_DIGITAL_TWIN = True
+except ImportError as e:
+    HAS_DIGITAL_TWIN = False
+    warnings.warn(f"Digital Twin module not fully available: {e}")
+
+try:
+    from ..causal_reasoning import (
+        CausalReasoningEngine,
+        CausalReasoningConfig,
+        CausalIntervention,
+        InterventionType,
+        OptimizationState,
+        GeneratedConstraint,
+        RewrittenObjective,
+        CausalGraph,
+        DesignPhase,
+    )
+    HAS_CAUSAL_REASONING = True
+except ImportError as e:
+    HAS_CAUSAL_REASONING = False
+    warnings.warn(f"Causal Reasoning module not fully available: {e}")
+
+try:
+    from ..quantum_layer import (
+        QuantumAccelerator,
+        QuantumAccelerationConfig,
+        QuantumBackend,
+        QuantumAlgorithmType,
+        OffloadStrategy,
+        QuantumResult,
+        QuantumTask,
+    )
+    HAS_QUANTUM_LAYER = True
+except ImportError as e:
+    HAS_QUANTUM_LAYER = False
+    warnings.warn(f"Quantum Layer module not fully available: {e}")
+
 
 T = TypeVar('T')
 
@@ -66,6 +116,10 @@ class ExecutionResult:
     fused_result: Optional[Any] = None
     pareto_front: Optional[Any] = None
     best_design: Optional[Any] = None
+    
+    digital_twin_state: Optional[Any] = None
+    causal_interventions: Optional[List[Any]] = None
+    quantum_results: Optional[List[Any]] = None
     
     metadata: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
@@ -119,10 +173,41 @@ class ApeironEngine:
         
         self._pinn_problem_config: Optional[Dict[str, Any]] = None
         
+        self.digital_twin_manager: Optional[Any] = None
+        self.causal_reasoning_engine: Optional[Any] = None
+        self.quantum_accelerator: Optional[Any] = None
+        
         if HAS_PINN_NSGA3:
             self.logger.info("PINN+NSGA-III modules available")
         else:
             self.logger.warning("PINN+NSGA-III modules not fully available")
+        
+        if HAS_DIGITAL_TWIN:
+            self.digital_twin_manager = DigitalTwinManager(
+                config=self.config.digital_twin,
+                logger=self.logger
+            )
+            self.logger.info("Digital Twin module available")
+        else:
+            self.logger.warning("Digital Twin module not fully available")
+        
+        if HAS_CAUSAL_REASONING:
+            self.causal_reasoning_engine = CausalReasoningEngine(
+                config=self.config.causal_reasoning,
+                logger=self.logger
+            )
+            self.logger.info("Causal Reasoning module available")
+        else:
+            self.logger.warning("Causal Reasoning module not fully available")
+        
+        if HAS_QUANTUM_LAYER:
+            self.quantum_accelerator = QuantumAccelerator(
+                config=self.config.quantum_acceleration,
+                logger=self.logger
+            )
+            self.logger.info("Quantum Acceleration module available")
+        else:
+            self.logger.warning("Quantum Acceleration module not fully available")
         
         self.logger.info("All components initialized successfully")
     
@@ -1048,6 +1133,26 @@ class ApeironEngine:
                 "status": "available" if HAS_PINN_NSGA3 else "unavailable",
                 "problem_configured": self._pinn_problem_config is not None,
                 "objectives_configured": hasattr(self, '_design_config') and self._design_config is not None,
+            },
+            "digital_twin": {
+                "status": "available" if HAS_DIGITAL_TWIN else "unavailable",
+                "connected": self.digital_twin_manager.is_connected() if self.digital_twin_manager else False,
+                "manager_initialized": self.digital_twin_manager is not None,
+            },
+            "causal_reasoning": {
+                "status": "available" if HAS_CAUSAL_REASONING else "unavailable",
+                "llm_available": (
+                    self.causal_reasoning_engine.is_llm_available() 
+                    if self.causal_reasoning_engine else False
+                ),
+            },
+            "quantum_acceleration": {
+                "status": "available" if HAS_QUANTUM_LAYER else "unavailable",
+                "enabled": (
+                    self.quantum_accelerator.is_enabled() 
+                    if self.quantum_accelerator else False
+                ),
+                "backend": self.config.quantum_acceleration.backend,
             }
         }
         
@@ -1059,3 +1164,390 @@ class ApeironEngine:
             }
         
         return status
+    
+    # =========================================================================
+    # 数字孪生实时映射接口方法
+    # =========================================================================
+    
+    def setup_digital_twin(self,
+                          sensor_configs: Optional[List[Dict[str, Any]]] = None,
+                          auto_connect: bool = True) -> bool:
+        """
+        配置数字孪生实时映射接口。
+        
+        配置与物理世界传感器(IoT)的实时数据流对接。
+        
+        Args:
+            sensor_configs: 传感器配置列表，每个配置包含:
+                - adapter_type: "mqtt", "websocket", "csv", "mock"
+                - sensor_id: 传感器ID
+                - sensor_type: 传感器类型 (temperature, pressure, vibration等)
+                - 其他适配器特定的配置
+            auto_connect: 是否自动连接
+            
+        Returns:
+            True if setup successful
+        """
+        if not HAS_DIGITAL_TWIN or not self.digital_twin_manager:
+            self.logger.error("Digital Twin module not available")
+            return False
+        
+        try:
+            if sensor_configs:
+                for config in sensor_configs:
+                    adapter_type = config.get("adapter_type", "mock").lower()
+                    sensor_id = config.get("sensor_id", f"sensor_{time.time()}")
+                    
+                    if adapter_type == "mqtt":
+                        if not HAS_MQTT:
+                            self.logger.warning("paho-mqtt not installed, using mock adapter")
+                            adapter = MockSensorAdapter(
+                                adapter_id=sensor_id,
+                                sensor_type=SensorType(config.get("sensor_type", "temperature").lower()),
+                                logger=self.logger
+                            )
+                        else:
+                            adapter = MQTTDataAdapter(
+                                adapter_id=sensor_id,
+                                broker=config.get("broker", "localhost"),
+                                port=config.get("port", 1883),
+                                topic=config.get("topic", "apeiron/sensors/#"),
+                                username=config.get("username"),
+                                password=config.get("password"),
+                                sensor_type=SensorType(config.get("sensor_type", "temperature").lower()),
+                                logger=self.logger
+                            )
+                    
+                    elif adapter_type == "websocket":
+                        adapter = WebSocketDataAdapter(
+                            adapter_id=sensor_id,
+                            url=config.get("url", "ws://localhost:8080"),
+                            sensor_type=SensorType(config.get("sensor_type", "temperature").lower()),
+                            logger=self.logger
+                        )
+                    
+                    elif adapter_type == "csv":
+                        adapter = CSVFileAdapter(
+                            adapter_id=sensor_id,
+                            file_path=config.get("file_path", "sensor_data.csv"),
+                            sensor_type=SensorType(config.get("sensor_type", "temperature").lower()),
+                            loop_forever=config.get("loop_forever", True),
+                            logger=self.logger
+                        )
+                    
+                    else:
+                        adapter = MockSensorAdapter(
+                            adapter_id=sensor_id,
+                            sensor_type=SensorType(config.get("sensor_type", "temperature").lower()),
+                            base_value=config.get("base_value", 25.0),
+                            noise_std=config.get("noise_std", 0.5),
+                            logger=self.logger
+                        )
+                    
+                    self.digital_twin_manager.register_adapter(adapter, sensor_id)
+                    self.logger.info(f"Registered sensor adapter: {sensor_id} (type: {adapter_type})")
+            
+            if auto_connect:
+                connected = self.digital_twin_manager.connect_all()
+                if connected:
+                    self.logger.info("Digital Twin connected to all sensors")
+                else:
+                    self.logger.warning("Some sensors failed to connect")
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Failed to setup Digital Twin: {e}", exc_info=True)
+            return False
+    
+    def get_digital_twin_state(self) -> Optional[Any]:
+        """获取数字孪生当前状态。"""
+        if not self.digital_twin_manager:
+            return None
+        return self.digital_twin_manager.get_current_state()
+    
+    def get_model_parameters_from_sensors(self) -> Dict[str, float]:
+        """
+        根据传感器数据获取修正后的模型参数。
+        
+        这是"虚实共生"的核心功能：根据现实设备的实际运行数据
+        动态修正内部的物理模型参数。
+        """
+        if not self.digital_twin_manager:
+            return {}
+        return self.digital_twin_manager.get_model_parameters()
+    
+    def get_component_health(self, component_id: Optional[str] = None) -> Union[float, Dict[str, float]]:
+        """
+        获取组件健康状态（基于磨损预测）。
+        
+        Args:
+            component_id: 组件ID，None时返回所有组件
+            
+        Returns:
+            健康评分 (0-1) 或组件ID到健康评分的字典
+        """
+        if not self.digital_twin_manager:
+            return 1.0 if component_id else {}
+        return self.digital_twin_manager.get_component_health(component_id)
+    
+    def add_digital_twin_callback(self, callback: Callable[[Any], None]):
+        """
+        添加数字孪生状态更新回调。
+        
+        当传感器数据更新时，回调函数会被调用。
+        """
+        if self.digital_twin_manager:
+            self.digital_twin_manager.add_update_callback(callback)
+    
+    def disconnect_digital_twin(self) -> bool:
+        """断开数字孪生与所有传感器的连接。"""
+        if not self.digital_twin_manager:
+            return False
+        return self.digital_twin_manager.disconnect_all()
+    
+    # =========================================================================
+    # 因果推理约束生成器方法
+    # =========================================================================
+    
+    def setup_causal_reasoning(self,
+                               design_variables: Optional[List[Dict[str, Any]]] = None,
+                               objectives: Optional[List[Dict[str, Any]]] = None,
+                               constraints: Optional[List[Dict[str, Any]]] = None) -> bool:
+        """
+        配置因果推理约束生成器。
+        
+        初始化因果图，用于后续的因果推理和约束生成。
+        
+        Args:
+            design_variables: 设计变量列表，每个变量包含:
+                - name: 变量名
+                - description: 描述
+                - domain: 取值范围
+            objectives: 目标函数列表
+            constraints: 约束条件列表
+            
+        Returns:
+            True if setup successful
+        """
+        if not HAS_CAUSAL_REASONING or not self.causal_reasoning_engine:
+            self.logger.error("Causal Reasoning module not available")
+            return False
+        
+        try:
+            if design_variables or objectives or constraints:
+                self.causal_reasoning_engine.initialize_causal_graph(
+                    design_variables=design_variables or [],
+                    objectives=objectives or [],
+                    constraints=constraints or [],
+                )
+                self.logger.info("Causal graph initialized")
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Failed to setup Causal Reasoning: {e}", exc_info=True)
+            return False
+    
+    def diagnose_and_intervene(self,
+                               iteration: int,
+                               objective_values: List[float],
+                               constraint_violations: Dict[str, float],
+                               pareto_front_size: int = 0,
+                               convergence_rate: float = 0.0,
+                               diversity_score: float = 0.0,
+                               gradient_magnitude: float = 0.0,
+                               variable_values: Optional[np.ndarray] = None) -> List[Any]:
+        """
+        诊断优化状态并生成干预措施。
+        
+        当设计陷入局部最优或物理约束无法满足时，
+        系统自动"思考"并生成新的辅助约束条件或改写部分目标函数。
+        
+        Args:
+            iteration: 当前迭代次数
+            objective_values: 目标函数值列表
+            constraint_violations: 约束违反字典
+            pareto_front_size: 帕累托前沿大小
+            convergence_rate: 收敛速率
+            diversity_score: 多样性评分
+            gradient_magnitude: 梯度大小
+            variable_values: 当前变量值
+            
+        Returns:
+            干预措施列表
+        """
+        if not HAS_CAUSAL_REASONING or not self.causal_reasoning_engine:
+            self.logger.warning("Causal Reasoning module not available")
+            return []
+        
+        try:
+            state = OptimizationState(
+                iteration=iteration,
+                objective_values=objective_values,
+                constraint_violations=constraint_violations,
+                pareto_front_size=pareto_front_size,
+                convergence_rate=convergence_rate,
+                diversity_score=diversity_score,
+                gradient_magnitude=gradient_magnitude,
+                variable_values=variable_values,
+            )
+            
+            self.causal_reasoning_engine.update_state(state)
+            
+            interventions = self.causal_reasoning_engine.diagnose_and_intervene(state)
+            
+            if interventions:
+                self.logger.info(f"Generated {len(interventions)} causal intervention(s)")
+                for i, intv in enumerate(interventions):
+                    self.logger.info(f"  [{i+1}] {intv.intervention_type.value}: {intv.description[:50]}...")
+            
+            return interventions
+            
+        except Exception as e:
+            self.logger.error(f"Causal reasoning failed: {e}", exc_info=True)
+            return []
+    
+    def get_design_phase(self) -> Optional[str]:
+        """获取当前设计阶段。"""
+        if not self.causal_reasoning_engine:
+            return None
+        phase = self.causal_reasoning_engine.get_design_phase()
+        return phase.value if phase else None
+    
+    def get_causal_graph(self) -> Optional[Any]:
+        """获取因果图。"""
+        if not self.causal_reasoning_engine:
+            return None
+        return self.causal_reasoning_engine.get_causal_graph()
+    
+    def get_causal_statistics(self) -> Dict[str, Any]:
+        """获取因果推理统计信息。"""
+        if not self.causal_reasoning_engine:
+            return {}
+        return self.causal_reasoning_engine.get_statistics()
+    
+    # =========================================================================
+    # 量子-经典混合计算加速层方法
+    # =========================================================================
+    
+    def enable_quantum_acceleration(self, enabled: bool = True):
+        """启用或禁用量子加速。"""
+        if self.quantum_accelerator:
+            self.quantum_accelerator.set_enabled(enabled)
+            self.logger.info(f"Quantum acceleration {'enabled' if enabled else 'disabled'}")
+    
+    def is_quantum_available(self) -> bool:
+        """检查量子计算后端是否可用。"""
+        if not self.quantum_accelerator:
+            return False
+        return self.quantum_accelerator.is_quantum_available()
+    
+    def solve_with_quantum(self,
+                           objective_function: Callable[[np.ndarray], float],
+                           problem_size: int,
+                           algorithm_type: str = "qaoa",
+                           iterations: int = 100,
+                           num_layers: int = 3) -> Optional[Any]:
+        """
+        使用量子计算求解组合优化问题。
+        
+        利用量子退火或QAOA算法加速高维帕累托前沿搜索。
+        
+        Args:
+            objective_function: 目标函数
+            problem_size: 问题规模（变量数量）
+            algorithm_type: 算法类型: "qaoa", "vqe", "annealing"
+            iterations: 迭代次数
+            num_layers: 量子电路层数
+            
+        Returns:
+            量子计算结果
+        """
+        if not HAS_QUANTUM_LAYER or not self.quantum_accelerator:
+            self.logger.error("Quantum Layer module not available")
+            return None
+        
+        try:
+            if not self.quantum_accelerator.is_enabled():
+                self.logger.warning("Quantum acceleration is disabled")
+            
+            algo_type_map = {
+                "qaoa": QuantumAlgorithmType.QAOA,
+                "vqe": QuantumAlgorithmType.VQE,
+                "annealing": QuantumAlgorithmType.QUANTUM_ANNEALING,
+            }
+            algo_type = algo_type_map.get(algorithm_type.lower(), QuantumAlgorithmType.QAOA)
+            
+            self.logger.info(
+                f"Solving problem with quantum {algorithm_type} (size={problem_size})"
+            )
+            
+            result = self.quantum_accelerator.solve_combinatorial_optimization(
+                objective_function=objective_function,
+                problem_size=problem_size,
+                algorithm_type=algo_type,
+                iterations=iterations,
+                num_layers=num_layers,
+            )
+            
+            if result.success:
+                self.logger.info(
+                    f"Quantum optimization completed: optimal_value={result.optimal_value:.4e}, "
+                    f"time={result.execution_time_seconds:.3f}s"
+                )
+            else:
+                self.logger.warning(f"Quantum optimization failed: {result.error_message}")
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"Quantum optimization failed: {e}", exc_info=True)
+            return None
+    
+    def quantum_guided_mutation(self,
+                                 parent: np.ndarray,
+                                 mutation_rate: float = 0.1) -> np.ndarray:
+        """
+        量子引导变异。
+        
+        利用量子计算的随机性和叠加态特性来引导变异方向。
+        """
+        if not self.quantum_accelerator or not self.quantum_accelerator.is_enabled():
+            offspring = parent + np.random.normal(0, mutation_rate, len(parent))
+            return np.clip(offspring, 0, 1)
+        
+        return self.quantum_accelerator.quantum_guided_mutation(parent, mutation_rate)
+    
+    def quantum_guided_selection(self,
+                                  population: List[np.ndarray],
+                                  fitnesses: List[float],
+                                  num_select: int = 1) -> List[int]:
+        """
+        量子引导选择。
+        
+        利用量子振幅放大来增加优秀个体的选择概率。
+        """
+        if not self.quantum_accelerator or not self.quantum_accelerator.is_enabled():
+            fitness_array = np.array(fitnesses)
+            min_fitness = np.min(fitness_array)
+            if min_fitness < 0:
+                fitness_array = fitness_array - min_fitness + 1e-6
+            probabilities = fitness_array / np.sum(fitness_array)
+            selected = np.random.choice(
+                len(population),
+                size=num_select,
+                p=probabilities,
+                replace=False if num_select <= len(population) else True,
+            )
+            return list(selected)
+        
+        return self.quantum_accelerator.quantum_guided_selection(
+            population, fitnesses, num_select
+        )
+    
+    def get_quantum_statistics(self) -> Dict[str, Any]:
+        """获取量子加速统计信息。"""
+        if not self.quantum_accelerator:
+            return {}
+        return self.quantum_accelerator.get_statistics()

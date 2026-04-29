@@ -1,5 +1,11 @@
 from .core.engine import ApeironEngine, ExecutionResult
-from .core.config import Configuration, RLOptimizerConfig
+from .core.config import (
+    Configuration,
+    RLOptimizerConfig,
+    DigitalTwinConfig,
+    CausalReasoningConfig,
+    QuantumAccelerationConfig,
+)
 
 from .rl_optimizer.engine import RLOptimizationEngine, ActiveSolver, RLSolution, TrainingStats
 from .rl_optimizer.config import RLAlgorithm, ExplorationStrategy
@@ -109,10 +115,74 @@ try:
 except ImportError:
     HAS_FUSED = False
 
+try:
+    from .digital_twin import (
+        DigitalTwinManager,
+        DigitalTwinConfig as DigitalTwinModuleConfig,
+        TwinState,
+        SensorReading,
+        DataQuality,
+        SensorType,
+        MQTTDataAdapter,
+        WebSocketDataAdapter,
+        CSVFileAdapter,
+        MockSensorAdapter,
+        DataCalibrator,
+        AnomalyDetector,
+        ModelCorrector,
+        WearPredictor,
+    )
+    HAS_DIGITAL_TWIN = True
+except ImportError:
+    HAS_DIGITAL_TWIN = False
+
+try:
+    from .causal_reasoning import (
+        CausalReasoningEngine,
+        CausalReasoningConfig as CausalReasoningModuleConfig,
+        CausalIntervention,
+        InterventionType,
+        OptimizationState,
+        GeneratedConstraint,
+        RewrittenObjective,
+        CausalGraph,
+        DesignPhase,
+        CausalNode,
+        CausalEdge,
+        OpenAIProvider,
+        AnthropicProvider,
+        MockLLMProvider,
+    )
+    HAS_CAUSAL_REASONING = True
+except ImportError:
+    HAS_CAUSAL_REASONING = False
+
+try:
+    from .quantum_layer import (
+        QuantumAccelerator,
+        QuantumAccelerationConfig as QuantumAccelerationModuleConfig,
+        QuantumBackend,
+        QuantumAlgorithmType,
+        OffloadStrategy,
+        QuantumResult,
+        QuantumTask,
+        ClassicalSimulatorProvider,
+        QiskitProvider,
+        PaddleQuantumProvider,
+        TaskRouter,
+        QuantumEvolutionOperators,
+    )
+    HAS_QUANTUM_LAYER = True
+except ImportError:
+    HAS_QUANTUM_LAYER = False
+
 __all__ = [
     'ApeironEngine',
     'Configuration',
     'RLOptimizerConfig',
+    'DigitalTwinConfig',
+    'CausalReasoningConfig',
+    'QuantumAccelerationConfig',
     'ExecutionResult',
     'RLOptimizationEngine',
     'ActiveSolver',
@@ -206,4 +276,56 @@ if HAS_FUSED:
         'FusionCycleResult',
     ])
 
-__version__ = '1.1.0'
+if HAS_DIGITAL_TWIN:
+    __all__.extend([
+        'DigitalTwinManager',
+        'DigitalTwinConfig',
+        'TwinState',
+        'SensorReading',
+        'DataQuality',
+        'SensorType',
+        'MQTTDataAdapter',
+        'WebSocketDataAdapter',
+        'CSVFileAdapter',
+        'MockSensorAdapter',
+        'DataCalibrator',
+        'AnomalyDetector',
+        'ModelCorrector',
+        'WearPredictor',
+    ])
+
+if HAS_CAUSAL_REASONING:
+    __all__.extend([
+        'CausalReasoningEngine',
+        'CausalReasoningConfig',
+        'CausalIntervention',
+        'InterventionType',
+        'OptimizationState',
+        'GeneratedConstraint',
+        'RewrittenObjective',
+        'CausalGraph',
+        'DesignPhase',
+        'CausalNode',
+        'CausalEdge',
+        'OpenAIProvider',
+        'AnthropicProvider',
+        'MockLLMProvider',
+    ])
+
+if HAS_QUANTUM_LAYER:
+    __all__.extend([
+        'QuantumAccelerator',
+        'QuantumAccelerationConfig',
+        'QuantumBackend',
+        'QuantumAlgorithmType',
+        'OffloadStrategy',
+        'QuantumResult',
+        'QuantumTask',
+        'ClassicalSimulatorProvider',
+        'QiskitProvider',
+        'PaddleQuantumProvider',
+        'TaskRouter',
+        'QuantumEvolutionOperators',
+    ])
+
+__version__ = '1.2.0'
