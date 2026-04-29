@@ -5,6 +5,8 @@ from .core.config import (
     DigitalTwinConfig,
     CausalReasoningConfig,
     QuantumAccelerationConfig,
+    SurrogateModelConfig,
+    HQASConfig,
 )
 
 from .rl_optimizer.engine import RLOptimizationEngine, ActiveSolver, RLSolution, TrainingStats
@@ -176,6 +178,36 @@ try:
 except ImportError:
     HAS_QUANTUM_LAYER = False
 
+try:
+    from .surrogate_model import (
+        SurrogateModelManager,
+        SurrogateModelConfig as SurrogateModelModuleConfig,
+        SurrogatePrediction,
+        ProblemFeatures,
+        QuantumHardwareState,
+        HardwareStatus,
+        HardwareMonitor,
+        HistoricalPerformance,
+    )
+    HAS_SURROGATE_MODEL = True
+except ImportError:
+    HAS_SURROGATE_MODEL = False
+
+try:
+    from .hqas import (
+        HQAS,
+        HQASConfig as HQASModuleConfig,
+        HQASMutationOperator,
+        QuantumVariationGenerator,
+        QuantumCircuitBuilder,
+        CircuitType,
+        VariationType,
+        VariationDistribution,
+    )
+    HAS_HQAS = True
+except ImportError:
+    HAS_HQAS = False
+
 __all__ = [
     'ApeironEngine',
     'Configuration',
@@ -183,6 +215,8 @@ __all__ = [
     'DigitalTwinConfig',
     'CausalReasoningConfig',
     'QuantumAccelerationConfig',
+    'SurrogateModelConfig',
+    'HQASConfig',
     'ExecutionResult',
     'RLOptimizationEngine',
     'ActiveSolver',
@@ -328,4 +362,28 @@ if HAS_QUANTUM_LAYER:
         'QuantumEvolutionOperators',
     ])
 
-__version__ = '1.2.0'
+if HAS_SURROGATE_MODEL:
+    __all__.extend([
+        'SurrogateModelManager',
+        'SurrogateModelConfig',
+        'SurrogatePrediction',
+        'ProblemFeatures',
+        'QuantumHardwareState',
+        'HardwareStatus',
+        'HardwareMonitor',
+        'HistoricalPerformance',
+    ])
+
+if HAS_HQAS:
+    __all__.extend([
+        'HQAS',
+        'HQASConfig',
+        'HQASMutationOperator',
+        'QuantumVariationGenerator',
+        'QuantumCircuitBuilder',
+        'CircuitType',
+        'VariationType',
+        'VariationDistribution',
+    ])
+
+__version__ = '1.3.0'

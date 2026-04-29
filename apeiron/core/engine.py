@@ -90,11 +90,43 @@ try:
         OffloadStrategy,
         QuantumResult,
         QuantumTask,
+        TaskRouter,
     )
     HAS_QUANTUM_LAYER = True
 except ImportError as e:
     HAS_QUANTUM_LAYER = False
     warnings.warn(f"Quantum Layer module not fully available: {e}")
+
+try:
+    from ..surrogate_model import (
+        SurrogateModelManager,
+        SurrogateModelConfig,
+        SurrogatePrediction,
+        ProblemFeatures,
+        QuantumHardwareState,
+        HardwareStatus,
+        HardwareMonitor,
+        HistoricalPerformance,
+    )
+    HAS_SURROGATE_MODEL = True
+except ImportError as e:
+    HAS_SURROGATE_MODEL = False
+    warnings.warn(f"Surrogate Model module not fully available: {e}")
+
+try:
+    from ..hqas import (
+        HQAS,
+        HQASConfig,
+        HQASMutationOperator,
+        QuantumVariationGenerator,
+        QuantumCircuitBuilder,
+        CircuitType,
+        VariationType,
+    )
+    HAS_HQAS = True
+except ImportError as e:
+    HAS_HQAS = False
+    warnings.warn(f"HQAS module not fully available: {e}")
 
 
 T = TypeVar('T')
@@ -177,6 +209,10 @@ class ApeironEngine:
         self.causal_reasoning_engine: Optional[Any] = None
         self.quantum_accelerator: Optional[Any] = None
         
+        self.surrogate_model_manager: Optional[Any] = None
+        self.hqas_optimizer: Optional[Any] = None
+        self._surrogate_initialized = False
+        
         if HAS_PINN_NSGA3:
             self.logger.info("PINN+NSGA-III modules available")
         else:
@@ -208,6 +244,49 @@ class ApeironEngine:
             self.logger.info("Quantum Acceleration module available")
         else:
             self.logger.warning("Quantum Acceleration module not fully available")
+        
+        if HAS_SURROGATE_MODEL:
+            self.surrogate_model_manager = SurrogateModelManager(
+                use_torch=self.config.surrogate_model.use_torch,
+                hw_feature_dim=self.config.surrogate_model.hw_feature_dim,
+                problem_feature_dim=self.config.surrogate_model.problem_feature_dim,
+                logger=self.logger
+            )
+            self.surrogate_model_manager.set_thresholds(
+                offload_threshold=self.config.surrogate_model.offload_threshold,
+                confidence_threshold=self.config.surrogate_model.confidence_threshold,
+            )
+            self.logger.info("Surrogate Model module available")
+        else:
+            self.logger.warning("Surrogate Model module not fully available")
+        
+        if HAS_HQAS and self.config.hqas.use_hqas_instead_of_qaoa:
+            circuit_type_map = {
+                "hardware_efficient": CircuitType.HARDWARE_EFFICIENT,
+                "entanglement_specific": CircuitType.ENTANGLEMENT_SPECIFIC,
+                "phase_estimation": CircuitType.PHASE_ESTIMATION,
+                "custom": CircuitType.CUSTOM,
+            }
+            circuit_type = circuit_type_map.get(
+                self.config.hqas.circuit_type,
+                CircuitType.ENTANGLEMENT_SPECIFIC
+            )
+            
+            self.hqas_optimizer = HQAS(
+                num_qubits=self.config.hqas.num_qubits,
+                num_layers=self.config.hqas.num_layers,
+                circuit_type=circuit_type,
+                mutation_rate=self.config.hqas.mutation_rate,
+                crossover_rate=self.config.hqas.crossover_rate,
+                population_size=self.config.hqas.population_size,
+                num_elites=self.config.hqas.num_elites,
+                use_quantum_mutation=self.config.hqas.use_quantum_mutation,
+                use_quantum_selection=self.config.hqas.use_quantum_selection,
+                logger=self.logger
+            )
+            self.logger.info(f"HQAS module available (using {circuit_type.value} circuits)")
+        else:
+            self.logger.info("HQAS module not enabled or not available")
         
         self.logger.info("All components initialized successfully")
     
@@ -1551,3 +1630,498 @@ class ApeironEngine:
         if not self.quantum_accelerator:
             return {}
         return self.quantum_accelerator.get_statistics()
+    
+    # =========================================================================
+    # 代理模型 (Surrogate Model) 方法
+    # =========================================================================
+    
+    def initialize_surrogate_model(self,
+                                   register_hardware_monitors: bool = True) -> bool:
+        """
+        初始化代理模型系统。
+        
+        代理模型用于：
+        1. 实时监控量子硬件状态（退相干时间、门保真度、通信延迟）
+        2. 预测量子预期加速比
+        3. 辅助TaskRouter进行动态任务路由决策
+        
+        核心创新：
+        - 不再仅依赖问题规模进行路由决策
+        - 仅当预测量子优势大于通信开销时才触发量子协处理器
+        
+        Args:
+            register_hardware_monitors: 是否注册硬件监控器
+            
+        Returns:
+            True if initialization successful
+        """
+        if not HAS_SURROGATE_MODEL or not self.surrogate_model_manager:
+            self.logger.error("Surrogate Model module not available")
+            return False
+        
+        try:
+            if register_hardware_monitors:
+                self.surrogate_model_manager.register_hardware_monitor(
+                    hardware_id="quantum_simulator_001",
+                    backend_name="simulator",
+                    start_monitoring=self.config.surrogate_model.enable_hardware_monitoring,
+                )
+                self.logger.info("Registered default hardware monitor: quantum_simulator_001")
+            
+            self._surrogate_initialized = True
+            self.logger.info("Surrogate Model system initialized successfully")
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Failed to initialize Surrogate Model: {e}", exc_info=True)
+            return False
+    
+    def register_quantum_hardware(self,
+                                  hardware_id: str,
+                                  backend_name: str = "simulator",
+                                  start_monitoring: bool = True) -> Optional[Any]:
+        """
+        注册新的量子硬件监控器。
+        
+        监控器会实时收集：
+        - 退相干时间 (T1, T2)
+        - 门保真度 (1Q, 2Q)
+        - 经典-量子通信延迟
+        - 队列等待时间
+        
+        Args:
+            hardware_id: 硬件唯一标识
+            backend_name: 后端名称
+            start_monitoring: 是否启动监控线程
+            
+        Returns:
+            HardwareMonitor 实例或 None
+        """
+        if not HAS_SURROGATE_MODEL or not self.surrogate_model_manager:
+            self.logger.error("Surrogate Model module not available")
+            return None
+        
+        try:
+            monitor = self.surrogate_model_manager.register_hardware_monitor(
+                hardware_id=hardware_id,
+                backend_name=backend_name,
+                start_monitoring=start_monitoring,
+            )
+            self.logger.info(f"Registered hardware monitor: {hardware_id} (backend: {backend_name})")
+            return monitor
+        except Exception as e:
+            self.logger.error(f"Failed to register hardware monitor: {e}")
+            return None
+    
+    def predict_quantum_speedup(self,
+                                 num_variables: int,
+                                 num_objectives: int = 1,
+                                 num_constraints: int = 0,
+                                 problem_type: str = "combinatorial",
+                                 problem_complexity: float = 0.5,
+                                 expected_classical_runtime_ms: Optional[float] = None,
+                                 hardware_id: Optional[str] = None) -> Optional[Any]:
+        """
+        使用代理模型预测量子加速比。
+        
+        这是动态路由决策的核心：
+        - 预测：量子加速比、通信开销、净加速比
+        - 决策：仅当净加速比 > 阈值时才卸载到量子
+        
+        Args:
+            num_variables: 问题变量数量
+            num_objectives: 目标函数数量
+            num_constraints: 约束数量
+            problem_type: 问题类型
+            problem_complexity: 问题复杂度估计 (0-1)
+            expected_classical_runtime_ms: 预期经典运行时间
+            hardware_id: 指定硬件ID，None时自动选择最佳硬件
+            
+        Returns:
+            SurrogatePrediction 实例或 None
+        """
+        if not HAS_SURROGATE_MODEL or not self.surrogate_model_manager:
+            self.logger.warning("Surrogate Model not available, returning None")
+            return None
+        
+        try:
+            if expected_classical_runtime_ms is None:
+                expected_classical_runtime_ms = float(num_variables * 100)
+            
+            expected_quantum_runtime_ms = float(num_variables * 10)
+            
+            problem_features = ProblemFeatures(
+                problem_type=problem_type,
+                num_variables=num_variables,
+                num_objectives=num_objectives,
+                num_constraints=num_constraints,
+                problem_complexity=problem_complexity,
+                connectivity_density=0.5,
+                expected_classical_runtime_ms=expected_classical_runtime_ms,
+                expected_quantum_runtime_ms=expected_quantum_runtime_ms,
+            )
+            
+            prediction = self.surrogate_model_manager.predict(
+                problem_features=problem_features,
+                hardware_id=hardware_id,
+            )
+            
+            self.logger.debug(
+                f"Surrogate prediction: speedup={prediction.predicted_speedup:.2f}x, "
+                f"overhead={prediction.predicted_communication_overhead_ms:.2f}ms, "
+                f"net_speedup={prediction.net_speedup:.2f}x, "
+                f"should_offload={prediction.should_offload}"
+            )
+            
+            return prediction
+            
+        except Exception as e:
+            self.logger.error(f"Speedup prediction failed: {e}", exc_info=True)
+            return None
+    
+    def should_offload_to_quantum(self,
+                                   num_variables: int,
+                                   num_objectives: int = 1,
+                                   num_constraints: int = 0) -> Tuple[bool, Optional[Any]]:
+        """
+        判断是否应该卸载到量子协处理器。
+        
+        这是动态路由决策的核心方法：
+        - 使用代理模型预测量子加速比
+        - 计算净加速比 = 量子加速比 - 通信开销
+        - 仅当净加速比 > 阈值时才触发量子
+        
+        与原方法的区别：
+        - 原方法：仅依赖问题规模 (num_variables > threshold)
+        - 新方法：基于代理模型预测的"量子预期加速比"
+        
+        Args:
+            num_variables: 变量数量
+            num_objectives: 目标数量
+            num_constraints: 约束数量
+            
+        Returns:
+            (should_offload, prediction) 元组
+        """
+        if not HAS_SURROGATE_MODEL or not self.surrogate_model_manager:
+            threshold = self.config.quantum_acceleration.dimension_threshold
+            should_offload = num_variables >= threshold
+            self.logger.warning(
+                f"Surrogate Model not available, using threshold-based decision: "
+                f"num_variables={num_variables} >= threshold={threshold} → {should_offload}"
+            )
+            return should_offload, None
+        
+        prediction = self.predict_quantum_speedup(
+            num_variables=num_variables,
+            num_objectives=num_objectives,
+            num_constraints=num_constraints,
+        )
+        
+        if prediction is None:
+            threshold = self.config.quantum_acceleration.dimension_threshold
+            return num_variables >= threshold, None
+        
+        return prediction.should_offload, prediction
+    
+    def record_quantum_performance(self,
+                                    actual_speedup: float,
+                                    actual_overhead_ms: float,
+                                    actual_quantum_runtime_ms: float,
+                                    actual_classical_runtime_ms: float,
+                                    problem_features: Optional[Any] = None,
+                                    hardware_state: Optional[Any] = None):
+        """
+        记录量子实际性能，用于更新代理模型。
+        
+        这实现了代理模型的在线学习：
+        - 每次量子执行后记录实际性能
+        - 使用这些数据更新代理模型的预测能力
+        - 实现真正的"学习型"动态路由
+        
+        Args:
+            actual_speedup: 实际观测到的加速比
+            actual_overhead_ms: 实际通信开销 (ms)
+            actual_quantum_runtime_ms: 实际量子运行时间 (ms)
+            actual_classical_runtime_ms: 实际经典运行时间 (ms)
+            problem_features: 问题特征
+            hardware_state: 硬件状态
+        """
+        if not HAS_SURROGATE_MODEL or not self.surrogate_model_manager:
+            return
+        
+        try:
+            perf = HistoricalPerformance(
+                problem_features=problem_features,
+                hardware_state=hardware_state,
+                actual_speedup=actual_speedup,
+                actual_communication_overhead_ms=actual_overhead_ms,
+                actual_quantum_runtime_ms=actual_quantum_runtime_ms,
+                actual_classical_runtime_ms=actual_classical_runtime_ms,
+                success=True,
+            )
+            
+            self.surrogate_model_manager.record_performance(perf)
+            
+            self.logger.debug(
+                f"Recorded quantum performance: speedup={actual_speedup:.2f}x, "
+                f"quantum_time={actual_quantum_runtime_ms}ms"
+            )
+            
+        except Exception as e:
+            self.logger.error(f"Failed to record quantum performance: {e}")
+    
+    def get_surrogate_statistics(self) -> Dict[str, Any]:
+        """获取代理模型统计信息。"""
+        if not self.surrogate_model_manager:
+            return {}
+        return self.surrogate_model_manager.get_statistics()
+    
+    # =========================================================================
+    # 混合变分量子求解器 (HQAS) 方法
+    # =========================================================================
+    
+    def solve_with_hqas(self,
+                        fitness_function: Callable[[np.ndarray], float],
+                        num_variables: int,
+                        num_generations: int = 100,
+                        bounds: Optional[List[Tuple[float, float]]] = None,
+                        use_surrogate_for_routing: bool = True) -> Optional[Dict[str, Any]]:
+        """
+        使用混合变分量子求解器（HQAS）求解优化问题。
+        
+        核心创新：
+        1. 放弃通用的QAOA/VQE，采用"微量子、宏经典"策略
+        2. 使用变分量子电路生成种群的非高斯变异分布
+        3. 直接在经典进化算法框架内嵌入量子纠缠算子
+        4. 规避复杂的量子-经典数据转换
+        
+        与QAOA/VQE的区别：
+        - QAOA/VQE：将完整问题编码到量子态，扩展性差
+        - HQAS：仅使用少量量子位生成变异分布，经典算法处理主体
+        
+        量子纠缠算子的优势：
+        - 量子态的概率分布天然是非高斯的、多峰的
+        - 有助于跳出局部最优
+        - 量子纠缠可以建模变量间的复杂相关性
+        
+        Args:
+            fitness_function: 适应度函数（最小化）
+            num_variables: 变量数量
+            num_generations: 进化代数
+            bounds: 变量边界 [(min, max), ...]
+            use_surrogate_for_routing: 是否使用代理模型进行动态路由决策
+            
+        Returns:
+            HQAS优化结果字典
+        """
+        if not HAS_HQAS:
+            self.logger.error("HQAS module not available")
+            return None
+        
+        try:
+            if use_surrogate_for_routing:
+                should_offload, prediction = self.should_offload_to_quantum(
+                    num_variables=num_variables,
+                )
+                
+                if not should_offload:
+                    self.logger.info(
+                        f"Surrogate model recommends classical optimization. "
+                        f"Net speedup={prediction.net_speedup:.2f}x if prediction else 'N/A' < "
+                        f"threshold={self.config.surrogate_model.offload_threshold}x"
+                    )
+                    return self._solve_with_classical_ea(
+                        fitness_function, num_variables, num_generations, bounds
+                    )
+                else:
+                    self.logger.info(
+                        f"Surrogate model recommends quantum acceleration. "
+                        f"Net speedup={prediction.net_speedup:.2f}x > "
+                        f"threshold={self.config.surrogate_model.offload_threshold}x"
+                    )
+            
+            self.logger.info(
+                f"Starting HQAS optimization with {self.config.hqas.num_qubits} qubits, "
+                f"{self.config.hqas.num_layers} layers"
+            )
+            
+            if self.hqas_optimizer is None:
+                circuit_type_map = {
+                    "hardware_efficient": CircuitType.HARDWARE_EFFICIENT,
+                    "entanglement_specific": CircuitType.ENTANGLEMENT_SPECIFIC,
+                    "phase_estimation": CircuitType.PHASE_ESTIMATION,
+                    "custom": CircuitType.CUSTOM,
+                }
+                circuit_type = circuit_type_map.get(
+                    self.config.hqas.circuit_type,
+                    CircuitType.ENTANGLEMENT_SPECIFIC
+                )
+                
+                self.hqas_optimizer = HQAS(
+                    num_qubits=self.config.hqas.num_qubits,
+                    num_layers=self.config.hqas.num_layers,
+                    circuit_type=circuit_type,
+                    mutation_rate=self.config.hqas.mutation_rate,
+                    crossover_rate=self.config.hqas.crossover_rate,
+                    population_size=self.config.hqas.population_size,
+                    num_elites=self.config.hqas.num_elites,
+                    use_quantum_mutation=self.config.hqas.use_quantum_mutation,
+                    use_quantum_selection=self.config.hqas.use_quantum_selection,
+                    logger=self.logger
+                )
+            
+            self.hqas_optimizer.initialize_population(
+                num_variables=num_variables,
+                bounds=bounds,
+            )
+            
+            result = self.hqas_optimizer.evolve(
+                num_generations=num_generations,
+                fitness_function=fitness_function,
+            )
+            
+            best_ind, best_fitness = self.hqas_optimizer.get_best_individual()
+            
+            self.logger.info(
+                f"HQAS optimization complete: best_fitness={best_fitness:.6f}"
+            )
+            
+            hqas_stats = self.hqas_optimizer.get_statistics()
+            
+            return {
+                "solver": "HQAS",
+                "best_individual": best_ind,
+                "best_fitness": best_fitness,
+                "generation": result.get("generation", num_generations),
+                "best_fitness_history": result.get("best_fitness_history", []),
+                "avg_fitness_history": result.get("avg_fitness_history", []),
+                "hqas_statistics": hqas_stats,
+                "num_qubits": self.config.hqas.num_qubits,
+                "num_layers": self.config.hqas.num_layers,
+                "circuit_type": self.config.hqas.circuit_type,
+            }
+            
+        except Exception as e:
+            self.logger.error(f"HQAS optimization failed: {e}", exc_info=True)
+            return None
+    
+    def _solve_with_classical_ea(self,
+                                  fitness_function: Callable[[np.ndarray], float],
+                                  num_variables: int,
+                                  num_generations: int,
+                                  bounds: Optional[List[Tuple[float, float]]] = None) -> Dict[str, Any]:
+        """经典进化算法作为备选方案。"""
+        self.logger.info("Using classical evolutionary algorithm (backup)")
+        
+        if bounds is None:
+            bounds = [(0.0, 1.0)] * num_variables
+        
+        population_size = 100
+        population = []
+        for _ in range(population_size):
+            ind = np.array([
+                np.random.uniform(low, high)
+                for low, high in bounds
+            ])
+            population.append(ind)
+        
+        best_fitness_history = []
+        avg_fitness_history = []
+        
+        best_individual = None
+        best_fitness = float('inf')
+        
+        for gen in range(num_generations):
+            fitnesses = [fitness_function(ind) for ind in population]
+            
+            current_best = min(fitnesses)
+            current_avg = np.mean(fitnesses)
+            best_fitness_history.append(current_best)
+            avg_fitness_history.append(current_avg)
+            
+            if current_best < best_fitness:
+                best_fitness = current_best
+                best_individual = population[np.argmin(fitnesses)].copy()
+            
+            sorted_indices = np.argsort(fitnesses)
+            elites = [population[i].copy() for i in sorted_indices[:5]]
+            
+            new_population = elites.copy()
+            
+            while len(new_population) < population_size:
+                parent1_idx = np.random.choice(sorted_indices[:20])
+                parent2_idx = np.random.choice(sorted_indices[:20])
+                
+                parent1 = population[parent1_idx]
+                parent2 = population[parent2_idx]
+                
+                crossover_point = np.random.randint(1, num_variables)
+                child = np.concatenate([parent1[:crossover_point], parent2[crossover_point:]])
+                
+                mutation_mask = np.random.random(num_variables) < 0.1
+                child[mutation_mask] += np.random.normal(0, 0.1, np.sum(mutation_mask))
+                child = np.clip(child, 0, 1)
+                
+                new_population.append(child)
+            
+            population = new_population
+        
+        return {
+            "solver": "Classical_EA",
+            "best_individual": best_individual,
+            "best_fitness": best_fitness,
+            "generation": num_generations,
+            "best_fitness_history": best_fitness_history,
+            "avg_fitness_history": avg_fitness_history,
+            "population_size": population_size,
+        }
+    
+    def hqas_quantum_mutation(self,
+                               parent: np.ndarray,
+                               use_quantum_entanglement: bool = True) -> np.ndarray:
+        """
+        使用HQAS量子变异算子进行变异。
+        
+        核心创新：
+        - 使用变分量子电路生成非高斯变异分布
+        - 量子纠缠建模变量间的相关性
+        - 直接嵌入经典进化算法框架
+        
+        与经典变异的区别：
+        - 经典高斯变异：单峰、对称、变量独立
+        - 量子变异：多峰、非对称、变量间有量子关联
+        
+        Args:
+            parent: 父代个体
+            use_quantum_entanglement: 是否使用量子纠缠
+            
+        Returns:
+            变异后的子代个体
+        """
+        if not HAS_HQAS or not self.hqas_optimizer:
+            offspring = parent + np.random.normal(0, 0.1, len(parent))
+            return np.clip(offspring, 0, 1)
+        
+        try:
+            if self.hqas_optimizer._mutation_operator:
+                offspring = self.hqas_optimizer._mutation_operator.mutate(
+                    parent,
+                    use_quantum=use_quantum_entanglement,
+                )
+                return offspring
+            else:
+                offspring = parent + np.random.normal(0, 0.1, len(parent))
+                return np.clip(offspring, 0, 1)
+                
+        except Exception as e:
+            self.logger.error(f"HQAS quantum mutation failed: {e}")
+            offspring = parent + np.random.normal(0, 0.1, len(parent))
+            return np.clip(offspring, 0, 1)
+    
+    def get_hqas_statistics(self) -> Dict[str, Any]:
+        """获取HQAS统计信息。"""
+        if not self.hqas_optimizer:
+            return {}
+        return self.hqas_optimizer.get_statistics()

@@ -726,19 +726,30 @@ class TaskRouter:
         self,
         config: QuantumAccelerationConfig,
         logger: Optional[logging.Logger] = None,
+        surrogate_manager: Optional[Any] = None,
     ):
         self.config = config
         self.logger = logger or logging.getLogger("QuantumLayer.Router")
         
+        self._surrogate_manager = surrogate_manager
+        
         self._classical_stats = {"count": 0, "total_time": 0.0}
         self._quantum_stats = {"count": 0, "total_time": 0.0}
         self._speedup_history: List[float] = []
+        
+        self._last_prediction: Optional[Any] = None
+        self._prediction_history: List[Dict[str, Any]] = []
+    
+    def set_surrogate_manager(self, surrogate_manager: Any):
+        self._surrogate_manager = surrogate_manager
+        self.logger.info("Surrogate model manager set for TaskRouter")
     
     def should_offload(
         self,
         problem_size: int,
         population_size: int = 0,
         algorithm_type: Optional[QuantumAlgorithmType] = None,
+        problem_features: Optional[Any] = None,
     ) -> bool:
         strategy = self.config.offload_strategy
         
@@ -746,7 +757,13 @@ class TaskRouter:
             return False
         elif strategy == OffloadStrategy.ALWAYS_QUANTUM:
             return True
-        elif strategy == OffloadStrategy.AUTO:
+        
+        if self._surrogate_manager is not None:
+            return self._should_offload_with_surrogate(
+                problem_size, population_size, algorithm_type, problem_features
+            )
+        
+        if strategy == OffloadStrategy.AUTO:
             return (
                 problem_size >= self.config.dimension_threshold
                 or population_size >= self.config.population_threshold
@@ -766,11 +783,76 @@ class TaskRouter:
         
         return False
     
+    def _should_offload_with_surrogate(
+        self,
+        problem_size: int,
+        population_size: int = 0,
+        algorithm_type: Optional[QuantumAlgorithmType] = None,
+        problem_features: Optional[Any] = None,
+    ) -> bool:
+        try:
+            from ..surrogate_model import ProblemFeatures, SurrogateModelManager
+        except ImportError:
+            self.logger.warning("Surrogate model not available, falling back to threshold-based routing")
+            return (
+                problem_size >= self.config.dimension_threshold
+                or population_size >= self.config.population_threshold
+            )
+        
+        if problem_features is None:
+            problem_features = ProblemFeatures(
+                problem_type=algorithm_type.value if algorithm_type else "combinatorial",
+                num_variables=problem_size,
+                num_objectives=1,
+                num_constraints=0,
+                problem_complexity=0.5,
+                connectivity_density=0.3,
+                expected_classical_runtime_ms=float(problem_size * 100),
+                expected_quantum_runtime_ms=float(problem_size * 10),
+            )
+        
+        if self._surrogate_manager is not None:
+            prediction = self._surrogate_manager.predict(problem_features)
+            self._last_prediction = prediction
+            
+            prediction_record = {
+                "timestamp": time.time(),
+                "problem_size": problem_size,
+                "predicted_speedup": prediction.predicted_speedup,
+                "predicted_overhead": prediction.predicted_communication_overhead_ms,
+                "net_speedup": prediction.net_speedup,
+                "should_offload": prediction.should_offload,
+                "confidence": prediction.confidence,
+            }
+            self._prediction_history.append(prediction_record)
+            
+            self.logger.debug(
+                f"Surrogate prediction: speedup={prediction.predicted_speedup:.2f}x, "
+                f"overhead={prediction.predicted_communication_overhead_ms:.2f}ms, "
+                f"net_speedup={prediction.net_speedup:.2f}x, "
+                f"should_offload={prediction.should_offload}"
+            )
+            
+            return prediction.should_offload
+        
+        return (
+            problem_size >= self.config.dimension_threshold
+            or population_size >= self.config.population_threshold
+        )
+    
+    def get_last_prediction(self) -> Optional[Any]:
+        return self._last_prediction
+    
+    def get_prediction_history(self, n: int = 10) -> List[Dict[str, Any]]:
+        return self._prediction_history[-n:]
+    
     def record_execution(
         self,
         is_quantum: bool,
         execution_time: float,
         speedup: Optional[float] = None,
+        actual_speedup: Optional[float] = None,
+        actual_overhead: Optional[float] = None,
     ):
         if is_quantum:
             self._quantum_stats["count"] += 1
@@ -781,6 +863,21 @@ class TaskRouter:
         
         if speedup is not None:
             self._speedup_history.append(speedup)
+        
+        if actual_speedup is not None and self._surrogate_manager is not None:
+            try:
+                from ..surrogate_model import HistoricalPerformance, QuantumHardwareState, ProblemFeatures
+                
+                perf = HistoricalPerformance(
+                    actual_speedup=actual_speedup,
+                    actual_communication_overhead_ms=actual_overhead if actual_overhead else 0.0,
+                    actual_quantum_runtime_ms=execution_time,
+                    actual_classical_runtime_ms=execution_time * actual_speedup if actual_speedup else execution_time,
+                    success=True,
+                )
+                self._surrogate_manager.record_performance(perf)
+            except Exception as e:
+                self.logger.debug(f"Failed to record performance to surrogate: {e}")
     
     def get_statistics(self) -> Dict[str, Any]:
         return {
@@ -791,6 +888,8 @@ class TaskRouter:
             "avg_speedup": (
                 np.mean(self._speedup_history) if self._speedup_history else None
             ),
+            "using_surrogate": self._surrogate_manager is not None,
+            "prediction_count": len(self._prediction_history),
         }
 
 

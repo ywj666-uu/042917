@@ -20,6 +20,58 @@ except ImportError:
 
 
 @dataclass
+class SurrogateModelConfig:
+    use_torch: bool = True
+    
+    hw_feature_dim: int = 15
+    problem_feature_dim: int = 10
+    hidden_dims: List[int] = field(default_factory=lambda: [128, 64, 32])
+    dropout_rate: float = 0.2
+    
+    offload_threshold: float = 1.05
+    confidence_threshold: float = 0.6
+    
+    learning_rate: float = 0.001
+    batch_size: int = 32
+    epochs_per_update: int = 10
+    
+    enable_hardware_monitoring: bool = True
+    hardware_update_interval_ms: float = 1000.0
+    
+    max_history_size: int = 10000
+    
+    logging_enabled: bool = True
+
+
+@dataclass
+class HQASConfig:
+    num_qubits: int = 4
+    num_layers: int = 2
+    circuit_type: str = "entanglement_specific"
+    
+    mutation_rate: float = 0.1
+    crossover_rate: float = 0.7
+    population_size: int = 100
+    num_elites: int = 5
+    
+    use_quantum_mutation: bool = True
+    use_quantum_selection: bool = False
+    
+    quantum_mutation_fraction: float = 0.3
+    quantum_selection_fraction: float = 0.2
+    
+    enable_quantum_entanglement: bool = True
+    entanglement_strength: float = 0.5
+    
+    learning_rate: float = 0.01
+    update_frequency: int = 10
+    
+    use_hqas_instead_of_qaoa: bool = True
+    
+    logging_enabled: bool = True
+
+
+@dataclass
 class FeatureDistillationConfig:
     latent_dim: int = 64
     num_layers: int = 3
@@ -185,6 +237,9 @@ class Configuration:
     causal_reasoning: CausalReasoningConfig = field(default_factory=CausalReasoningConfig)
     quantum_acceleration: QuantumAccelerationConfig = field(default_factory=QuantumAccelerationConfig)
     
+    surrogate_model: SurrogateModelConfig = field(default_factory=SurrogateModelConfig)
+    hqas: HQASConfig = field(default_factory=HQASConfig)
+    
     random_seed: int = 42
     verbose: bool = True
     log_level: str = "INFO"
@@ -224,6 +279,9 @@ class Configuration:
         causal_reasoning = CausalReasoningConfig(**config_dict.get("causal_reasoning", {}))
         quantum_acceleration = QuantumAccelerationConfig(**config_dict.get("quantum_acceleration", {}))
         
+        surrogate_model = SurrogateModelConfig(**config_dict.get("surrogate_model", {}))
+        hqas = HQASConfig(**config_dict.get("hqas", {}))
+        
         return cls(
             feature_distillation=feature_distillation,
             topology=topology,
@@ -238,6 +296,8 @@ class Configuration:
             digital_twin=digital_twin,
             causal_reasoning=causal_reasoning,
             quantum_acceleration=quantum_acceleration,
+            surrogate_model=surrogate_model,
+            hqas=hqas,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")
@@ -267,4 +327,6 @@ class Configuration:
             raise ValueError("Latent space dimension must be positive")
         if self.quantum_acceleration.dimension_threshold < 2:
             raise ValueError("Quantum acceleration dimension threshold must be at least 2")
+        if self.hqas.num_qubits < 2:
+            raise ValueError("HQAS number of qubits must be at least 2")
         return True
