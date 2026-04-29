@@ -1,8 +1,22 @@
 import json
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, Optional, List
+from copy import deepcopy
 
 from ..rl_optimizer.config import RLOptimizerConfig
+
+try:
+    from ..pinn.config import (
+        PINNConfig as PINNConfigClass,
+        NSGA3Config as NSGA3ConfigClass,
+        FusedConfig as FusedConfigClass,
+    )
+    HAS_PINN_MODULES = True
+except ImportError:
+    HAS_PINN_MODULES = False
+    PINNConfigClass = object
+    NSGA3ConfigClass = object
+    FusedConfigClass = object
 
 
 @dataclass
@@ -79,9 +93,30 @@ class Configuration:
     physics: PhysicsConfig = field(default_factory=PhysicsConfig)
     rl_optimizer: RLOptimizerConfig = field(default_factory=RLOptimizerConfig)
     
+    pinn_config: Any = None
+    nsga3_config: Any = None
+    fused_config: Any = None
+    
     random_seed: int = 42
     verbose: bool = True
     log_level: str = "INFO"
+    
+    def __post_init__(self):
+        if HAS_PINN_MODULES:
+            if self.pinn_config is None:
+                self.pinn_config = PINNConfigClass()
+            elif isinstance(self.pinn_config, dict):
+                self.pinn_config = PINNConfigClass.from_dict(self.pinn_config)
+            
+            if self.nsga3_config is None:
+                self.nsga3_config = NSGA3ConfigClass()
+            elif isinstance(self.nsga3_config, dict):
+                self.nsga3_config = NSGA3ConfigClass()
+            
+            if self.fused_config is None:
+                self.fused_config = FusedConfigClass()
+            elif isinstance(self.fused_config, dict):
+                self.fused_config = FusedConfigClass()
     
     @classmethod
     def from_dict(cls, config_dict: Dict[str, Any]) -> "Configuration":
@@ -93,6 +128,10 @@ class Configuration:
         physics = PhysicsConfig(**config_dict.get("physics", {}))
         rl_optimizer = RLOptimizerConfig.from_dict(config_dict.get("rl_optimizer", {}))
         
+        pinn_config = config_dict.get("pinn_config")
+        nsga3_config = config_dict.get("nsga3_config")
+        fused_config = config_dict.get("fused_config")
+        
         return cls(
             feature_distillation=feature_distillation,
             topology=topology,
@@ -101,6 +140,9 @@ class Configuration:
             code_generation=code_generation,
             physics=physics,
             rl_optimizer=rl_optimizer,
+            pinn_config=pinn_config,
+            nsga3_config=nsga3_config,
+            fused_config=fused_config,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")

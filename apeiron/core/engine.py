@@ -4,6 +4,13 @@ from dataclasses import dataclass, field
 import inspect
 import time
 import numpy as np
+import warnings
+
+try:
+    import torch
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
 
 from .config import Configuration
 from ..feature_distillation.distiller import FeatureDistiller
@@ -26,6 +33,19 @@ from ..pluggable_constraints.field_equations import FieldEquation, FieldEquation
 from ..pluggable_constraints.simulation_data import SimulationDataInterface, SimulationDataRegistry
 from ..utils.helpers import setup_logger, Timer
 
+try:
+    from ..pinn.config import (
+        PINNConfig, PDEConfig, DesignObjective, OptimizationMode, PDEType,
+        BoundaryConditionType, BoundaryConditionConfig
+    )
+    from ..pinn.solver import PINNSolver, PINNSolution
+    from ..nsga3 import NSGA3Algorithm, NSGA3Result, ParetoFront, Individual
+    from ..fused_optimizer import FusedOptimizer, FusedOptimizationResult, FusionCycleResult
+    HAS_PINN_NSGA3 = True
+except ImportError as e:
+    HAS_PINN_NSGA3 = False
+    warnings.warn(f"PINN/NSGA-III modules not fully available: {e}")
+
 
 T = TypeVar('T')
 
@@ -40,6 +60,13 @@ class ExecutionResult:
     physics_validation: Optional[Dict[str, Any]] = None
     rl_solution: Optional[RLSolution] = None
     training_stats: Optional[TrainingStats] = None
+    
+    pinn_solution: Optional[Any] = None
+    nsga3_result: Optional[Any] = None
+    fused_result: Optional[Any] = None
+    pareto_front: Optional[Any] = None
+    best_design: Optional[Any] = None
+    
     metadata: Dict[str, Any] = field(default_factory=dict)
     error_message: Optional[str] = None
 
@@ -85,6 +112,17 @@ class ApeironEngine:
             config=self.config.rl_optimizer,
             logger=self.logger
         )
+        
+        self.pinn_solver: Optional[Any] = None
+        self.nsga3_algorithm: Optional[Any] = None
+        self.fused_optimizer: Optional[Any] = None
+        
+        self._pinn_problem_config: Optional[Dict[str, Any]] = None
+        
+        if HAS_PINN_NSGA3:
+            self.logger.info("PINN+NSGA-III modules available")
+        else:
+            self.logger.warning("PINN+NSGA-III modules not fully available")
         
         self.logger.info("All components initialized successfully")
     
@@ -520,3 +558,504 @@ class ApeironEngine:
     def get_training_statistics(self) -> Dict[str, Any]:
         """Get detailed training statistics from the RL engine."""
         return self.active_solver.get_training_stats()
+    
+    def setup_pinn_problem(self,
+                           pde_type: str = "poisson",
+                           input_dim: int = 2,
+                           output_dim: int = 1,
+                           domain: Optional[Dict[str, Tuple[float, float]]] = None,
+                           boundary_conditions: Optional[List[Dict[str, Any]]] = None,
+                           parameters: Optional[Dict[str, float]] = None,
+                           source_terms: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        Setup a PINN problem with physics constraints as HARD constraints.
+        
+        This defines the PDE problem that the neural network must satisfy
+        as hard constraints embedded in the loss function.
+        
+        Args:
+            pde_type: Type of PDE (poisson, heat, wave, maxwell, navier_stokes, linear_elasticity)
+            input_dim: Input dimension (spatial + time)
+            output_dim: Output dimension (field variables)
+            domain: Domain bounds for each dimension
+            boundary_conditions: List of boundary conditions
+            parameters: PDE parameters (e.g., diffusion coefficient, wave speed)
+            source_terms: Source terms in the PDE
+            
+        Returns:
+            True if setup successful
+        """
+        if not HAS_PINN_NSGA3:
+            self.logger.error("PINN modules not available")
+            return False
+        
+        try:
+            pde_type_enum = PDEType(pde_type.lower())
+            
+            self._pinn_problem_config = {
+                "pde_type": pde_type_enum,
+                "input_dim": input_dim,
+                "output_dim": output_dim,
+                "domain": domain or {'x': (0.0, 1.0), 'y': (0.0, 1.0)},
+                "boundary_conditions": boundary_conditions or [],
+                "parameters": parameters or {},
+                "source_terms": source_terms or {},
+            }
+            
+            self.logger.info(f"PINN problem configured:")
+            self.logger.info(f"  - PDE type: {pde_type}")
+            self.logger.info(f"  - Input dimension: {input_dim}")
+            self.logger.info(f"  - Output dimension: {output_dim}")
+            self.logger.info(f"  - Domain: {self._pinn_problem_config['domain']}")
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Failed to setup PINN problem: {e}")
+            return False
+    
+    def setup_design_objectives(self,
+                                 objectives: List[Dict[str, Any]],
+                                 variable_bounds: List[Tuple[float, float]],
+                                 variable_dim: Optional[int] = None) -> bool:
+        """
+        Setup design objectives as SOFT constraints for multi-objective optimization.
+        
+        These objectives are optimized by NSGA-III while PINN ensures
+        the physics constraints are satisfied.
+        
+        Args:
+            objectives: List of objective specifications with:
+                - name: Objective name
+                - direction: 'minimize' or 'maximize'
+                - weight: Weight for this objective
+                - evaluation_function: Function to evaluate the objective
+            variable_bounds: Bounds for each design variable [(min, max), ...]
+            variable_dim: Number of design variables (inferred from variable_bounds if None)
+            
+        Returns:
+            True if setup successful
+        """
+        if not HAS_PINN_NSGA3:
+            self.logger.error("NSGA-III modules not available")
+            return False
+        
+        try:
+            var_dim = variable_dim if variable_dim else len(variable_bounds)
+            
+            self._design_config = {
+                "objectives": objectives,
+                "variable_bounds": variable_bounds,
+                "variable_dim": var_dim,
+            }
+            
+            self.logger.info(f"Design objectives configured:")
+            self.logger.info(f"  - Number of variables: {var_dim}")
+            self.logger.info(f"  - Number of objectives: {len(objectives)}")
+            
+            for obj in objectives:
+                self.logger.info(f"    - {obj.get('name', 'unnamed')}: {obj.get('direction', 'minimize')}")
+            
+            return True
+            
+        except Exception as e:
+            self.logger.error(f"Failed to setup design objectives: {e}")
+            return False
+    
+    def solve_with_pinn(self,
+                        epochs: int = 1000,
+                        callback: Optional[Callable] = None) -> Optional[Any]:
+        """
+        Solve the problem using only PINN.
+        
+        This trains the physics-informed neural network to satisfy
+        the PDE constraints (hard constraints) embedded in the loss function.
+        
+        Args:
+            epochs: Number of training epochs
+            callback: Optional callback function
+            
+        Returns:
+            PINNSolution or None
+        """
+        if not HAS_PINN_NSGA3:
+            self.logger.error("PINN modules not available")
+            return None
+        
+        if not self._pinn_problem_config:
+            self.logger.error("PINN problem not configured. Call setup_pinn_problem() first.")
+            return None
+        
+        try:
+            self.logger.info("Starting PINN-only optimization...")
+            
+            pinn_config = self.config.pinn_config if hasattr(self.config, 'pinn_config') and self.config.pinn_config else PINNConfig()
+            pinn_config.epochs = epochs
+            
+            bc_configs = []
+            for bc_dict in self._pinn_problem_config.get("boundary_conditions", []):
+                bc_type = BoundaryConditionType(bc_dict.get('type', 'dirichlet').lower())
+                bc_configs.append(
+                    BoundaryConditionConfig(
+                        condition_type=bc_type,
+                        value=bc_dict.get('value'),
+                        value_function=bc_dict.get('value_function'),
+                        region=bc_dict.get('region', 'all'),
+                    )
+                )
+            
+            pde_config = PDEConfig(
+                pde_type=self._pinn_problem_config["pde_type"],
+                input_dim=self._pinn_problem_config["input_dim"],
+                output_dim=self._pinn_problem_config["output_dim"],
+                domain=self._pinn_problem_config["domain"],
+                parameters=self._pinn_problem_config.get("parameters", {}),
+                source_terms=self._pinn_problem_config.get("source_terms"),
+                boundary_conditions=bc_configs,
+            )
+            
+            self.pinn_solver = PINNSolver(
+                pinn_config=pinn_config,
+                pde_config=pde_config,
+                logger_instance=self.logger
+            )
+            
+            result = self.pinn_solver.train(max_epochs=epochs, callback=callback)
+            
+            self.logger.info(f"PINN training complete. Final loss: {result.final_loss:.2e}")
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"PINN solving failed: {e}", exc_info=True)
+            return None
+    
+    def solve_with_nsga3(self,
+                          generations: int = 100,
+                          population_size: int = 100,
+                          callback: Optional[Callable] = None) -> Optional[Any]:
+        """
+        Solve the problem using only NSGA-III.
+        
+        This performs multi-objective optimization on the design objectives
+        (soft constraints) without PINN guidance.
+        
+        Args:
+            generations: Number of generations
+            population_size: Population size
+            callback: Optional callback function
+            
+        Returns:
+            NSGA3Result or None
+        """
+        if not HAS_PINN_NSGA3:
+            self.logger.error("NSGA-III modules not available")
+            return None
+        
+        if not hasattr(self, '_design_config') or not self._design_config:
+            self.logger.error("Design objectives not configured. Call setup_design_objectives() first.")
+            return None
+        
+        try:
+            self.logger.info("Starting NSGA-III-only optimization...")
+            
+            nsga3_config = self.config.nsga3_config if hasattr(self.config, 'nsga3_config') and self.config.nsga3_config else NSGA3Config()
+            nsga3_config.num_generations = generations
+            nsga3_config.population_size = population_size
+            nsga3_config.num_objectives = len(self._design_config["objectives"])
+            nsga3_config.variable_bounds = self._design_config["variable_bounds"]
+            
+            objective_functions = []
+            for obj in self._design_config["objectives"]:
+                eval_func = obj.get('evaluation_function')
+                if eval_func:
+                    objective_functions.append(eval_func)
+                else:
+                    idx = len(objective_functions)
+                    def create_default(idx):
+                        def default_obj(vars):
+                            return float(vars[idx % len(vars)])
+                        return default_obj
+                    objective_functions.append(create_default(idx))
+            
+            self.nsga3_algorithm = NSGA3Algorithm(
+                config=nsga3_config,
+                objective_functions=objective_functions,
+                constraint_functions=[],
+                variable_bounds=self._design_config["variable_bounds"],
+                gradient_callback=None,
+                logger_instance=self.logger
+            )
+            
+            result = self.nsga3_algorithm.evolve(max_generations=generations, callback=callback)
+            
+            self.logger.info(f"NSGA-III optimization complete.")
+            self.logger.info(f"  - Pareto front size: {result.pareto_front.size()}")
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"NSGA-III solving failed: {e}", exc_info=True)
+            return None
+    
+    def solve_with_fused_optimization(self,
+                                      cycles: int = 10,
+                                      pinn_iterations_per_cycle: int = 100,
+                                      nsga3_generations_per_cycle: int = 10,
+                                      callback: Optional[Callable] = None) -> Optional[ExecutionResult]:
+        """
+        Solve the problem using fused PINN+NSGA-III optimization.
+        
+        This is the core "one-click" intelligent engineering design method.
+        
+        Key innovations:
+        1. **Hard Constraints**: Physics field equations embedded in PINN loss
+        2. **Soft Constraints**: Design objectives optimized by NSGA-III
+        3. **Gradient-Guided Evolution**: PINN gradients guide NSGA-III mutation
+        4. **Pareto-Guided PINN**: NSGA-III solutions guide PINN training
+        
+        Architecture:
+        ```
+        ┌────────────────────────────────────────────────────────────────┐
+        │                    Fusion Cycle (Iterative)                      │
+        │                                                                  │
+        │  ┌──────────────┐    Gradient Info     ┌──────────────┐         │
+        │  │     PINN     │ ──────────────────► │   NSGA-III   │         │
+        │  │ (硬约束:物理) │   Gradient-Guided   │ (软约束:设计) │         │
+        │  │              │      Mutation       │              │         │
+        │  └──────────────┘                      └──────────────┘         │
+        │         ▲                                    │                    │
+        │         │    Pareto Solutions                │                    │
+        │         │    Pareto-Guided Training         │                    │
+        │         └────────────────────────────────────┘                    │
+        └────────────────────────────────────────────────────────────────┘
+        ```
+        
+        Args:
+            cycles: Number of fusion cycles
+            pinn_iterations_per_cycle: PINN iterations per cycle
+            nsga3_generations_per_cycle: NSGA-III generations per cycle
+            callback: Optional callback function
+            
+        Returns:
+            ExecutionResult with full optimization results
+        """
+        start_time = time.time()
+        metadata = {
+            "mode": "fused_pinn_nsga3",
+            "start_time": start_time,
+            "cycles": cycles,
+        }
+        
+        if not HAS_PINN_NSGA3:
+            error_msg = "PINN/NSGA-III modules not available"
+            self.logger.error(error_msg)
+            return ExecutionResult(
+                success=False,
+                error_message=error_msg,
+                metadata=metadata
+            )
+        
+        if not self._pinn_problem_config:
+            error_msg = "PINN problem not configured. Call setup_pinn_problem() first."
+            self.logger.error(error_msg)
+            return ExecutionResult(
+                success=False,
+                error_message=error_msg,
+                metadata=metadata
+            )
+        
+        if not hasattr(self, '_design_config') or not self._design_config:
+            error_msg = "Design objectives not configured. Call setup_design_objectives() first."
+            self.logger.error(error_msg)
+            return ExecutionResult(
+                success=False,
+                error_message=error_msg,
+                metadata=metadata
+            )
+        
+        try:
+            self.logger.info("="*60)
+            self.logger.info("Starting FUSED PINN+NSGA-III Optimization")
+            self.logger.info("="*60)
+            self.logger.info(f"  - Total cycles: {cycles}")
+            self.logger.info(f"  - PINN iterations per cycle: {pinn_iterations_per_cycle}")
+            self.logger.info(f"  - NSGA-III generations per cycle: {nsga3_generations_per_cycle}")
+            self.logger.info("="*60)
+            
+            pinn_config = self.config.pinn_config if hasattr(self.config, 'pinn_config') and self.config.pinn_config else PINNConfig()
+            nsga3_config = self.config.nsga3_config if hasattr(self.config, 'nsga3_config') and self.config.nsga3_config else NSGA3Config()
+            fused_config = self.config.fused_config if hasattr(self.config, 'fused_config') and self.config.fused_config else FusedConfig()
+            
+            fused_config.total_cycles = cycles
+            fused_config.pinn_iterations_per_cycle = pinn_iterations_per_cycle
+            fused_config.nsga3_generations_per_cycle = nsga3_generations_per_cycle
+            
+            bc_configs = []
+            for bc_dict in self._pinn_problem_config.get("boundary_conditions", []):
+                bc_type = BoundaryConditionType(bc_dict.get('type', 'dirichlet').lower())
+                bc_configs.append(
+                    BoundaryConditionConfig(
+                        condition_type=bc_type,
+                        value=bc_dict.get('value'),
+                        value_function=bc_dict.get('value_function'),
+                        region=bc_dict.get('region', 'all'),
+                    )
+                )
+            
+            pde_config = PDEConfig(
+                pde_type=self._pinn_problem_config["pde_type"],
+                input_dim=self._pinn_problem_config["input_dim"],
+                output_dim=self._pinn_problem_config["output_dim"],
+                domain=self._pinn_problem_config["domain"],
+                parameters=self._pinn_problem_config.get("parameters", {}),
+                source_terms=self._pinn_problem_config.get("source_terms"),
+                boundary_conditions=bc_configs,
+            )
+            
+            design_objectives = []
+            for obj_dict in self._design_config["objectives"]:
+                dobj = DesignObjective(
+                    name=obj_dict.get('name', 'unnamed'),
+                    direction=obj_dict.get('direction', 'minimize'),
+                    weight=obj_dict.get('weight', 1.0),
+                    evaluation_function=obj_dict.get('evaluation_function'),
+                )
+                design_objectives.append(dobj)
+            
+            variable_bounds = self._design_config["variable_bounds"]
+            
+            variable_mapping = self._design_config.get('variable_to_pinn_mapping')
+            
+            self.fused_optimizer = FusedOptimizer(
+                pinn_config=pinn_config,
+                pde_config=pde_config,
+                nsga3_config=nsga3_config,
+                fused_config=fused_config,
+                design_objectives=design_objectives,
+                variable_bounds=variable_bounds,
+                variable_to_pinn_mapping=variable_mapping,
+                logger_instance=self.logger
+            )
+            
+            def cycle_callback(cycle_idx, cycle_result):
+                if callback:
+                    callback(cycle_idx, cycle_result)
+            
+            result = self.fused_optimizer.optimize(callback=cycle_callback)
+            
+            metadata["total_time"] = time.time() - start_time
+            metadata["final_pareto_size"] = result.final_pareto_front.size()
+            metadata["best_objectives"] = result.design_objectives_values
+            
+            self.logger.info("="*60)
+            self.logger.info("FUSED Optimization Complete")
+            self.logger.info("="*60)
+            self.logger.info(f"  - Total time: {metadata['total_time']:.2f} seconds")
+            self.logger.info(f"  - Final Pareto front size: {metadata['final_pareto_size']}")
+            
+            if result.best_design:
+                self.logger.info(f"\n  Best Design (Compromise Solution):")
+                self.logger.info(f"    - Variables: {result.best_design.variables}")
+                self.logger.info(f"    - Constraint violation: {result.best_design.constraint_violation:.4e}")
+                for name, val in result.design_objectives_values.items():
+                    self.logger.info(f"    - {name}: {val:.4f}")
+            
+            return ExecutionResult(
+                success=True,
+                fused_result=result,
+                pareto_front=result.final_pareto_front,
+                best_design=result.best_design,
+                pinn_solution=result.best_pinn_solution,
+                metadata=metadata
+            )
+            
+        except Exception as e:
+            metadata["total_time"] = time.time() - start_time
+            error_msg = f"Fused optimization failed: {e}"
+            self.logger.error(error_msg, exc_info=True)
+            return ExecutionResult(
+                success=False,
+                error_message=error_msg,
+                metadata=metadata
+            )
+    
+    def get_pareto_front(self) -> Optional[Any]:
+        """Get the current Pareto front from NSGA-III optimization."""
+        if self.fused_optimizer:
+            return self.fused_optimizer.get_pareto_front()
+        elif self.nsga3_algorithm:
+            return self.nsga3_algorithm.get_pareto_front()
+        return None
+    
+    def get_best_design(self, weights: Optional[List[float]] = None) -> Optional[Any]:
+        """
+        Get the best design from the Pareto front.
+        
+        Args:
+            weights: Optional weights for each objective for compromise solution
+            
+        Returns:
+            Best design or None
+        """
+        pareto = self.get_pareto_front()
+        if pareto is None or not pareto.individuals:
+            return None
+        
+        try:
+            weights_np = np.array(weights) if weights else None
+            return pareto.get_compromise_solution(weights_np)
+        except Exception as e:
+            self.logger.error(f"Failed to get best design: {e}")
+            return None
+    
+    def get_component_status(self) -> Dict[str, Dict[str, Any]]:
+        """Get status of all system components."""
+        status = {
+            "feature_distiller": {
+                "status": "ready",
+                "config": self.config.feature_distillation.to_dict() if hasattr(self.config.feature_distillation, 'to_dict') else self.config.feature_distillation
+            },
+            "topology_generator": {
+                "status": "ready",
+                "config": self.config.topology.to_dict() if hasattr(self.config.topology, 'to_dict') else self.config.topology
+            },
+            "quantum_optimizer": {
+                "status": "ready",
+                "config": self.config.quantum_optimizer.to_dict() if hasattr(self.config.quantum_optimizer, 'to_dict') else self.config.quantum_optimizer
+            },
+            "latent_space_explorer": {
+                "status": "ready",
+                "config": self.config.latent_space.to_dict() if hasattr(self.config.latent_space, 'to_dict') else self.config.latent_space
+            },
+            "code_generator": {
+                "status": "ready",
+                "config": self.config.code_generation.to_dict() if hasattr(self.config.code_generation, 'to_dict') else self.config.code_generation
+            },
+            "physics_engine": {
+                "status": "ready",
+                "config": self.config.physics.to_dict() if hasattr(self.config.physics, 'to_dict') else self.config.physics
+            },
+            "rl_engine": {
+                "status": "ready",
+                "config": self.config.rl_optimizer.to_dict()
+            },
+            "active_solver": {
+                "status": "ready",
+                "available_constraints": self.list_available_constraints()
+            },
+            "pinn_nsga3": {
+                "status": "available" if HAS_PINN_NSGA3 else "unavailable",
+                "problem_configured": self._pinn_problem_config is not None,
+                "objectives_configured": hasattr(self, '_design_config') and self._design_config is not None,
+            }
+        }
+        
+        if self.fused_optimizer:
+            status["fused_optimizer"] = {
+                "status": "active",
+                "pinn_initialized": self.fused_optimizer.pinn_solver is not None,
+                "nsga3_initialized": self.fused_optimizer.nsga3_algorithm is not None,
+            }
+        
+        return status
