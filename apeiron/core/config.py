@@ -16,6 +16,12 @@ class IndustryType(str, Enum):
     GENERAL = "general"
 
 
+class CausalConstraint(str, Enum):
+    STRICT = "strict"
+    LOOSE = "loose"
+    NONE = "none"
+
+
 class TrainingPhase(str, Enum):
     EXPLORATION = "exploration"
     COMPETITION = "competition"
@@ -134,6 +140,18 @@ class IndustrialMetaverseConfig:
     logging_enabled: bool = True
     persist_to_disk: bool = False
     persistence_path: str = "./industrial_metaverse_data"
+    
+    spacetime_latent_enabled: bool = True
+    causal_timestamp_alignment: bool = True
+    causal_constraint: CausalConstraint = CausalConstraint.STRICT
+    max_time_drift_us: int = 10000
+    
+    geographic_baseline_enabled: bool = True
+    friday_peak_analysis_enabled: bool = True
+    grid_load_convolution_enabled: bool = True
+    
+    reference_timestamp: Optional[float] = None
+    reference_date: str = "2026-05-01"
 
 
 @dataclass

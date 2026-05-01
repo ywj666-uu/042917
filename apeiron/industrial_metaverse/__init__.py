@@ -4,6 +4,13 @@
 
 本模块提供与长春本地工业元宇宙平台的实时数据对接功能，
 实现物理工厂与数字孪生的"虚实共生"。
+
+版本: v1.6.0
+架构升级: 基于时空因果推理的动态特征融合架构
+    - 时间和地理隐变量注入机制
+    - 微秒级时间戳对齐（因果律保证）
+    - 时序分析与地理特性动态基线生成
+    - 周五晚高峰周期性特征卷积融合
 """
 
 import logging
@@ -22,6 +29,7 @@ from collections import deque
 from datetime import datetime, timedelta
 import numpy as np
 import warnings
+import math
 
 try:
     import paho.mqtt.client as mqtt
@@ -46,6 +54,12 @@ try:
     HAS_AIOHTTP = True
 except ImportError:
     HAS_AIOHTTP = False
+
+try:
+    import scipy.signal as signal
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
 
 
 class IndustryType(Enum):
@@ -81,9 +95,49 @@ class AlertSeverity(Enum):
     CRITICAL = "critical"
 
 
+class CausalConstraint(Enum):
+    STRICT = "strict"
+    LOOSE = "loose"
+    NONE = "none"
+
+
+@dataclass
+class SpacetimeLatentVars:
+    timestamp_us: int
+    date: str
+    hour_of_day: int
+    day_of_week: int
+    is_weekday: bool
+    is_friday: bool
+    is_evening_peak: bool
+    is_morning_peak: bool
+    is_work_hour: bool
+    location: str
+    region_code: int
+    climate_factor: float
+    grid_stability: float
+    seasonal_factor: float
+    encoded_vector: np.ndarray
+    
+    def to_vector(self) -> np.ndarray:
+        return np.array([
+            self.hour_of_day / 24.0,
+            self.day_of_week / 7.0,
+            1.0 if self.is_weekday else 0.0,
+            1.0 if self.is_friday else 0.0,
+            1.0 if self.is_evening_peak else 0.0,
+            1.0 if self.is_morning_peak else 0.0,
+            self.region_code / 100.0,
+            self.climate_factor,
+            self.grid_stability,
+            self.seasonal_factor,
+        ])
+
+
 @dataclass
 class EnergyConsumptionData:
     timestamp: float
+    timestamp_us: int
     device_id: str
     device_name: str
     active_power: float
@@ -95,10 +149,11 @@ class EnergyConsumptionData:
     energy_consumed_kwh: float
     cumulative_energy_kwh: float
     peak_demand_kw: float
+    spacetime_latent: Optional[SpacetimeLatentVars] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     
     def to_vector(self) -> np.ndarray:
-        return np.array([
+        base = np.array([
             self.active_power,
             self.reactive_power,
             self.apparent_power,
@@ -108,11 +163,17 @@ class EnergyConsumptionData:
             self.energy_consumed_kwh,
             self.peak_demand_kw,
         ])
+        
+        if self.spacetime_latent is not None:
+            return np.concatenate([base, self.spacetime_latent.to_vector()])
+        
+        return base
 
 
 @dataclass
 class EquipmentLoadData:
     timestamp: float
+    timestamp_us: int
     device_id: str
     device_name: str
     cpu_utilization: float
@@ -125,10 +186,11 @@ class EquipmentLoadData:
     queue_length: int
     task_count: int
     processing_rate: float
+    spacetime_latent: Optional[SpacetimeLatentVars] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     
     def to_vector(self) -> np.ndarray:
-        return np.array([
+        base = np.array([
             self.cpu_utilization / 100.0,
             self.memory_utilization / 100.0,
             self.disk_utilization / 100.0,
@@ -140,11 +202,17 @@ class EquipmentLoadData:
             min(self.task_count / 1000.0, 1.0),
             min(self.processing_rate / 1000.0, 1.0),
         ])
+        
+        if self.spacetime_latent is not None:
+            return np.concatenate([base, self.spacetime_latent.to_vector()])
+        
+        return base
 
 
 @dataclass
 class EquipmentStatusData:
     timestamp: float
+    timestamp_us: int
     device_id: str
     device_name: str
     health_status: EquipmentHealth
@@ -157,6 +225,7 @@ class EquipmentStatusData:
     last_maintenance_date: Optional[float]
     predicted_failure_probability: float
     remaining_useful_life: float
+    spacetime_latent: Optional[SpacetimeLatentVars] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     
     def to_vector(self) -> np.ndarray:
@@ -167,7 +236,8 @@ class EquipmentStatusData:
             EquipmentHealth.FAILED: 0.0,
             EquipmentHealth.UNKNOWN: 0.5,
         }
-        return np.array([
+        
+        base = np.array([
             health_map.get(self.health_status, 0.5),
             self.temperature / 100.0,
             self.vibration / 10.0,
@@ -178,6 +248,54 @@ class EquipmentStatusData:
             self.predicted_failure_probability,
             min(self.remaining_useful_life / 1000.0, 1.0),
         ])
+        
+        if self.spacetime_latent is not None:
+            return np.concatenate([base, self.spacetime_latent.to_vector()])
+        
+        return base
+
+
+@dataclass
+class AlignedTimeSeries:
+    device_id: str
+    start_time_us: int
+    end_time_us: int
+    sampling_interval_us: int
+    energy_samples: List[float]
+    load_samples: List[float]
+    status_samples: List[float]
+    timestamps_us: List[int]
+    causal_valid: bool
+    alignment_confidence: float
+
+
+@dataclass
+class DynamicGeographicBaseline:
+    region: str
+    baseline_type: str
+    reference_date: str
+    time_series_values: np.ndarray
+    time_series_timestamps: List[int]
+    friday_peak_amplitude: float
+    friday_peak_phase: float
+    grid_load_correlation: float
+    seasonal_adjustment: float
+    baseline_values: np.ndarray
+    upper_bound: np.ndarray
+    lower_bound: np.ndarray
+
+
+@dataclass
+class CausalTimestampReport:
+    device_id: str
+    virtual_timestamp_us: int
+    physical_timestamp_us: int
+    time_delta_us: int
+    causal_order_valid: bool
+    causal_constraint: str
+    violation_severity: float
+    corrective_action: str
+    report_time_us: int
 
 
 @dataclass
@@ -221,6 +339,707 @@ class IndustrialMetaverseConfig:
     logging_enabled: bool = True
     persist_to_disk: bool = False
     persistence_path: str = "./industrial_metaverse_data"
+    
+    spacetime_latent_enabled: bool = True
+    causal_timestamp_alignment: bool = True
+    causal_constraint: CausalConstraint = CausalConstraint.STRICT
+    max_time_drift_us: int = 10000
+    
+    geographic_baseline_enabled: bool = True
+    friday_peak_analysis_enabled: bool = True
+    grid_load_convolution_enabled: bool = True
+    
+    reference_timestamp: Optional[float] = None
+    reference_date: str = "2026-05-01"
+
+
+class SpacetimeLatentEncoder:
+    CHANGCHUN_REGION_CODE = 43
+    CHANGCHUN_CLIMATE_FACTOR = 0.65
+    CHANGCHUN_GRID_STABILITY = 0.92
+    
+    MORNING_PEAK_START = 8
+    MORNING_PEAK_END = 12
+    EVENING_PEAK_START = 18
+    EVENING_PEAK_END = 22
+    WORK_START = 8
+    WORK_END = 18
+    
+    FRIDAY_DAY_OF_WEEK = 4
+    
+    def __init__(
+        self,
+        config: IndustrialMetaverseConfig,
+        logger: Optional[logging.Logger] = None,
+    ):
+        self.config = config
+        self.logger = logger or logging.getLogger("Metaverse.SpacetimeEncoder")
+        self._reference_date = datetime.strptime(config.reference_date, "%Y-%m-%d").date()
+        self._seasonal_cache: Dict[int, float] = {}
+    
+    def encode(
+        self,
+        timestamp_seconds: Optional[float] = None,
+        timestamp_us: Optional[int] = None,
+    ) -> SpacetimeLatentVars:
+        if timestamp_us is not None:
+            ts = timestamp_us
+            dt = datetime.fromtimestamp(timestamp_us / 1_000_000.0)
+        elif timestamp_seconds is not None:
+            ts = int(timestamp_seconds * 1_000_000)
+            dt = datetime.fromtimestamp(timestamp_seconds)
+        else:
+            ts = int(time.time() * 1_000_000)
+            dt = datetime.now()
+        
+        hour_of_day = dt.hour
+        day_of_week = dt.weekday()
+        is_weekday = day_of_week < 5
+        is_friday = day_of_week == self.FRIDAY_DAY_OF_WEEK
+        
+        is_morning_peak = self.MORNING_PEAK_START <= hour_of_day < self.MORNING_PEAK_END
+        is_evening_peak = self.EVENING_PEAK_START <= hour_of_day < self.EVENING_PEAK_END
+        is_work_hour = self.WORK_START <= hour_of_day < self.WORK_END
+        
+        seasonal_factor = self._calculate_seasonal_factor(dt.month)
+        climate_factor = self._calculate_climate_factor(dt.month, dt.hour)
+        
+        region_code = self.CHANGCHUN_REGION_CODE
+        grid_stability = self.CHANGCHUN_GRID_STABILITY
+        
+        if is_evening_peak and is_friday:
+            grid_stability *= 0.95
+        
+        encoded_vector = np.array([
+            hour_of_day / 24.0,
+            day_of_week / 7.0,
+            1.0 if is_weekday else 0.0,
+            1.0 if is_friday else 0.0,
+            1.0 if is_evening_peak else 0.0,
+            1.0 if is_morning_peak else 0.0,
+            region_code / 100.0,
+            climate_factor,
+            grid_stability,
+            seasonal_factor,
+        ])
+        
+        return SpacetimeLatentVars(
+            timestamp_us=ts,
+            date=dt.strftime("%Y-%m-%d"),
+            hour_of_day=hour_of_day,
+            day_of_week=day_of_week,
+            is_weekday=is_weekday,
+            is_friday=is_friday,
+            is_evening_peak=is_evening_peak,
+            is_morning_peak=is_morning_peak,
+            is_work_hour=is_work_hour,
+            location=self.config.region,
+            region_code=region_code,
+            climate_factor=climate_factor,
+            grid_stability=grid_stability,
+            seasonal_factor=seasonal_factor,
+            encoded_vector=encoded_vector,
+        )
+    
+    def _calculate_seasonal_factor(self, month: int) -> float:
+        if month in self._seasonal_cache:
+            return self._seasonal_cache[month]
+        
+        seasonal_patterns = {
+            1: 0.80,
+            2: 0.85,
+            3: 0.95,
+            4: 1.00,
+            5: 1.05,
+            6: 1.10,
+            7: 1.15,
+            8: 1.10,
+            9: 1.00,
+            10: 0.95,
+            11: 0.90,
+            12: 0.85,
+        }
+        
+        factor = seasonal_patterns.get(month, 1.0)
+        self._seasonal_cache[month] = factor
+        return factor
+    
+    def _calculate_climate_factor(self, month: int, hour: int) -> float:
+        base_climate = self.CHANGCHUN_CLIMATE_FACTOR
+        
+        if month in [1, 2, 11, 12]:
+            base_climate += 0.15
+        elif month in [6, 7, 8]:
+            base_climate += 0.10
+        
+        if 8 <= hour < 18:
+            base_climate += 0.05
+        
+        return min(1.0, base_climate)
+    
+    def inject_into_energy_data(
+        self,
+        data: EnergyConsumptionData,
+    ) -> EnergyConsumptionData:
+        if data.spacetime_latent is None:
+            data.spacetime_latent = self.encode(
+                timestamp_seconds=data.timestamp,
+                timestamp_us=data.timestamp_us,
+            )
+        return data
+    
+    def inject_into_load_data(
+        self,
+        data: EquipmentLoadData,
+    ) -> EquipmentLoadData:
+        if data.spacetime_latent is None:
+            data.spacetime_latent = self.encode(
+                timestamp_seconds=data.timestamp,
+                timestamp_us=data.timestamp_us,
+            )
+        return data
+    
+    def inject_into_status_data(
+        self,
+        data: EquipmentStatusData,
+    ) -> EquipmentStatusData:
+        if data.spacetime_latent is None:
+            data.spacetime_latent = self.encode(
+                timestamp_seconds=data.timestamp,
+                timestamp_us=data.timestamp_us,
+            )
+        return data
+
+
+class CausalTimestampAligner:
+    def __init__(
+        self,
+        config: IndustrialMetaverseConfig,
+        logger: Optional[logging.Logger] = None,
+    ):
+        self.config = config
+        self.logger = logger or logging.getLogger("Metaverse.CausalAligner")
+        self._max_drift_us = config.max_time_drift_us
+        self._causal_constraint = config.causal_constraint
+        
+        self._virtual_clock_offset_us: int = 0
+        self._last_physical_timestamp_us: int = 0
+        self._alignment_history: deque = deque(maxlen=10000)
+        self._violation_history: deque = deque(maxlen=1000)
+        
+        self._lock = threading.Lock()
+    
+    def align(
+        self,
+        physical_timestamp_us: int,
+        virtual_timestamp_us: Optional[int] = None,
+        device_id: str = "unknown",
+    ) -> Tuple[int, CausalTimestampReport]:
+        with self._lock:
+            if virtual_timestamp_us is None:
+                virtual_timestamp_us = int(time.time() * 1_000_000)
+            
+            time_delta_us = virtual_timestamp_us - physical_timestamp_us
+            causal_order_valid = self._check_causal_order(
+                physical_timestamp_us,
+                virtual_timestamp_us,
+            )
+            
+            violation_severity = self._calculate_violation_severity(
+                time_delta_us,
+                causal_order_valid,
+            )
+            
+            corrective_action = self._determine_corrective_action(
+                violation_severity,
+                time_delta_us,
+            )
+            
+            aligned_timestamp_us = self._apply_correction(
+                physical_timestamp_us,
+                virtual_timestamp_us,
+                corrective_action,
+            )
+            
+            if not causal_order_valid or abs(time_delta_us) > self._max_drift_us:
+                self._handle_violation(
+                    physical_timestamp_us,
+                    virtual_timestamp_us,
+                    time_delta_us,
+                    violation_severity,
+                )
+            
+            report = CausalTimestampReport(
+                device_id=device_id,
+                virtual_timestamp_us=virtual_timestamp_us,
+                physical_timestamp_us=physical_timestamp_us,
+                time_delta_us=time_delta_us,
+                causal_order_valid=causal_order_valid,
+                causal_constraint=self._causal_constraint.value,
+                violation_severity=violation_severity,
+                corrective_action=corrective_action,
+                report_time_us=int(time.time() * 1_000_000),
+            )
+            
+            self._alignment_history.append({
+                "aligned_timestamp_us": aligned_timestamp_us,
+                "physical_timestamp_us": physical_timestamp_us,
+                "virtual_timestamp_us": virtual_timestamp_us,
+                "time_delta_us": time_delta_us,
+                "causal_valid": causal_order_valid,
+                "device_id": device_id,
+            })
+            
+            if causal_order_valid:
+                self._last_physical_timestamp_us = physical_timestamp_us
+            
+            return aligned_timestamp_us, report
+    
+    def _check_causal_order(
+        self,
+        physical_timestamp_us: int,
+        virtual_timestamp_us: int,
+    ) -> bool:
+        if self._causal_constraint == CausalConstraint.NONE:
+            return True
+        
+        if self._causal_constraint == CausalConstraint.LOOSE:
+            return virtual_timestamp_us >= physical_timestamp_us - self._max_drift_us
+        
+        return virtual_timestamp_us >= physical_timestamp_us
+    
+    def _calculate_violation_severity(
+        self,
+        time_delta_us: int,
+        causal_valid: bool,
+    ) -> float:
+        if causal_valid:
+            return 0.0
+        
+        normalized_delta = abs(time_delta_us) / self._max_drift_us
+        
+        if time_delta_us < 0:
+            severity = min(1.0, normalized_delta * 0.8)
+        else:
+            severity = min(1.0, normalized_delta * 0.3)
+        
+        return severity
+    
+    def _determine_corrective_action(
+        self,
+        violation_severity: float,
+        time_delta_us: int,
+    ) -> str:
+        if violation_severity == 0.0:
+            return "no_correction_needed"
+        
+        if violation_severity < 0.3:
+            return "minor_clock_adjustment"
+        elif violation_severity < 0.7:
+            return "clock_synchronization"
+        else:
+            return "force_physical_timestamp"
+    
+    def _apply_correction(
+        self,
+        physical_timestamp_us: int,
+        virtual_timestamp_us: int,
+        corrective_action: str,
+    ) -> int:
+        if corrective_action == "no_correction_needed":
+            return virtual_timestamp_us
+        
+        if corrective_action == "minor_clock_adjustment":
+            adjustment = int((physical_timestamp_us - virtual_timestamp_us) * 0.1)
+            self._virtual_clock_offset_us += adjustment
+            return virtual_timestamp_us + adjustment
+        
+        if corrective_action == "clock_synchronization":
+            adjustment = int((physical_timestamp_us - virtual_timestamp_us) * 0.5)
+            self._virtual_clock_offset_us += adjustment
+            return virtual_timestamp_us + adjustment
+        
+        return physical_timestamp_us
+    
+    def _handle_violation(
+        self,
+        physical_timestamp_us: int,
+        virtual_timestamp_us: int,
+        time_delta_us: int,
+        violation_severity: float,
+    ):
+        self._violation_history.append({
+            "timestamp_us": int(time.time() * 1_000_000),
+            "physical_timestamp_us": physical_timestamp_us,
+            "virtual_timestamp_us": virtual_timestamp_us,
+            "time_delta_us": time_delta_us,
+            "violation_severity": violation_severity,
+        })
+        
+        if violation_severity > 0.7:
+            self.logger.warning(
+                f"Severe causal timestamp violation: "
+                f"delta={time_delta_us}us, severity={violation_severity:.2f}"
+            )
+    
+    def get_alignment_statistics(self) -> Dict[str, Any]:
+        if not self._alignment_history:
+            return {"total_alignments": 0}
+        
+        deltas = [h["time_delta_us"] for h in self._alignment_history]
+        causal_valid = [h["causal_valid"] for h in self._alignment_history]
+        
+        return {
+            "total_alignments": len(self._alignment_history),
+            "violation_count": len(self._violation_history),
+            "avg_time_delta_us": np.mean(deltas) if deltas else 0,
+            "std_time_delta_us": np.std(deltas) if deltas else 0,
+            "causal_valid_ratio": sum(causal_valid) / len(causal_valid) if causal_valid else 1.0,
+            "virtual_clock_offset_us": self._virtual_clock_offset_us,
+            "causal_constraint": self._causal_constraint.value,
+        }
+    
+    def align_energy_data(
+        self,
+        data: EnergyConsumptionData,
+        device_id: str,
+    ) -> Tuple[EnergyConsumptionData, CausalTimestampReport]:
+        aligned_ts, report = self.align(
+            physical_timestamp_us=data.timestamp_us,
+            device_id=device_id,
+        )
+        data.timestamp_us = aligned_ts
+        data.timestamp = aligned_ts / 1_000_000.0
+        return data, report
+    
+    def align_load_data(
+        self,
+        data: EquipmentLoadData,
+        device_id: str,
+    ) -> Tuple[EquipmentLoadData, CausalTimestampReport]:
+        aligned_ts, report = self.align(
+            physical_timestamp_us=data.timestamp_us,
+            device_id=device_id,
+        )
+        data.timestamp_us = aligned_ts
+        data.timestamp = aligned_ts / 1_000_000.0
+        return data, report
+    
+    def align_status_data(
+        self,
+        data: EquipmentStatusData,
+        device_id: str,
+    ) -> Tuple[EquipmentStatusData, CausalTimestampReport]:
+        aligned_ts, report = self.align(
+            physical_timestamp_us=data.timestamp_us,
+            device_id=device_id,
+        )
+        data.timestamp_us = aligned_ts
+        data.timestamp = aligned_ts / 1_000_000.0
+        return data, report
+
+
+class GeographicBaselineGenerator:
+    CHANGCHUN_HISTORICAL_GRID_LOAD = np.array([
+        0.45, 0.40, 0.38, 0.37, 0.38, 0.42,
+        0.55, 0.72, 0.85, 0.92, 0.88, 0.82,
+        0.78, 0.75, 0.73, 0.74, 0.76, 0.82,
+        0.95, 1.00, 0.98, 0.92, 0.85, 0.65,
+    ])
+    
+    FRIDAY_EVENING_BOOST = np.array([
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.02,
+        0.08, 0.15, 0.12, 0.08, 0.05, 0.02,
+    ])
+    
+    def __init__(
+        self,
+        config: IndustrialMetaverseConfig,
+        logger: Optional[logging.Logger] = None,
+    ):
+        self.config = config
+        self.logger = logger or logging.getLogger("Metaverse.BaselineGenerator")
+        
+        self._region = config.region
+        self._baseline_cache: Dict[str, DynamicGeographicBaseline] = {}
+        self._convolution_kernel = self._create_convolution_kernel()
+        
+        self._lock = threading.Lock()
+    
+    def _create_convolution_kernel(self) -> np.ndarray:
+        kernel_size = 7
+        sigma = 2.0
+        
+        x = np.linspace(-3, 3, kernel_size)
+        kernel = np.exp(-(x ** 2) / (2 * sigma ** 2))
+        kernel = kernel / kernel.sum()
+        
+        return kernel
+    
+    def generate_baseline(
+        self,
+        baseline_type: str = "energy",
+        reference_date: Optional[str] = None,
+    ) -> DynamicGeographicBaseline:
+        cache_key = f"{baseline_type}_{reference_date or self.config.reference_date}"
+        
+        with self._lock:
+            if cache_key in self._baseline_cache:
+                return self._baseline_cache[cache_key]
+        
+        ref_date = reference_date or self.config.reference_date
+        dt = datetime.strptime(ref_date, "%Y-%m-%d")
+        
+        hour_of_day = dt.hour
+        day_of_week = dt.weekday()
+        is_friday = day_of_week == 4
+        
+        base_load = self.CHANGCHUN_HISTORICAL_GRID_LOAD.copy()
+        
+        if baseline_type == "energy":
+            base_load = base_load * 1.0
+        elif baseline_type == "load":
+            base_load = base_load * 0.85
+        elif baseline_type == "status":
+            base_load = base_load * 0.70
+        
+        seasonal_adjustment = self._calculate_seasonal_adjustment(dt.month)
+        base_load = base_load * seasonal_adjustment
+        
+        friday_peak_amplitude = 0.0
+        friday_peak_phase = 0.0
+        
+        if is_friday:
+            friday_peak_amplitude = self.FRIDAY_EVENING_BOOST.max()
+            friday_peak_phase = 19.0
+            
+            friday_component = self._convolve_friday_peak(base_load)
+            base_load = base_load + friday_component
+        
+        if HAS_SCIPY:
+            smoothed_baseline = signal.convolve(
+                base_load,
+                self._convolution_kernel,
+                mode='same',
+            )
+        else:
+            smoothed_baseline = base_load
+        
+        baseline_std = np.std(base_load)
+        upper_bound = smoothed_baseline + baseline_std * 1.5
+        lower_bound = smoothed_baseline - baseline_std * 0.5
+        
+        timestamps_us = []
+        base_ts_us = int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1_000_000)
+        for hour in range(24):
+            timestamps_us.append(base_ts_us + hour * 3600 * 1_000_000)
+        
+        grid_load_correlation = self._calculate_grid_correlation(baseline_type)
+        
+        baseline = DynamicGeographicBaseline(
+            region=self._region,
+            baseline_type=baseline_type,
+            reference_date=ref_date,
+            time_series_values=base_load,
+            time_series_timestamps=timestamps_us,
+            friday_peak_amplitude=friday_peak_amplitude,
+            friday_peak_phase=friday_peak_phase,
+            grid_load_correlation=grid_load_correlation,
+            seasonal_adjustment=seasonal_adjustment,
+            baseline_values=smoothed_baseline,
+            upper_bound=upper_bound,
+            lower_bound=lower_bound,
+        )
+        
+        with self._lock:
+            self._baseline_cache[cache_key] = baseline
+        
+        return baseline
+    
+    def _convolve_friday_peak(self, base_load: np.ndarray) -> np.ndarray:
+        friday_pattern = self.FRIDAY_EVENING_BOOST.copy()
+        
+        if HAS_SCIPY:
+            return signal.convolve(
+                friday_pattern,
+                self._convolution_kernel,
+                mode='same',
+            )
+        else:
+            return friday_pattern
+    
+    def _calculate_seasonal_adjustment(self, month: int) -> float:
+        seasonal_factors = {
+            1: 1.25,
+            2: 1.20,
+            3: 1.10,
+            4: 1.00,
+            5: 0.95,
+            6: 1.05,
+            7: 1.15,
+            8: 1.15,
+            9: 1.00,
+            10: 0.95,
+            11: 1.10,
+            12: 1.20,
+        }
+        return seasonal_factors.get(month, 1.0)
+    
+    def _calculate_grid_correlation(self, baseline_type: str) -> float:
+        correlations = {
+            "energy": 0.95,
+            "load": 0.85,
+            "status": 0.70,
+        }
+        return correlations.get(baseline_type, 0.80)
+    
+    def get_baseline_at_time(
+        self,
+        baseline: DynamicGeographicBaseline,
+        hour_of_day: int,
+    ) -> float:
+        hour_idx = min(max(0, hour_of_day), 23)
+        return baseline.baseline_values[hour_idx]
+    
+    def is_anomaly_vs_baseline(
+        self,
+        value: float,
+        baseline: DynamicGeographicBaseline,
+        hour_of_day: int,
+        std_multiplier: float = 2.0,
+    ) -> Tuple[bool, float]:
+        hour_idx = min(max(0, hour_of_day), 23)
+        
+        baseline_val = baseline.baseline_values[hour_idx]
+        upper = baseline.upper_bound[hour_idx]
+        lower = baseline.lower_bound[hour_idx]
+        
+        std = (upper - baseline_val) / 1.5
+        
+        deviation = abs(value - baseline_val) / std if std > 0 else 0
+        is_anomaly = deviation > std_multiplier
+        
+        return is_anomaly, deviation
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        return {
+            "cached_baselines": len(self._baseline_cache),
+            "region": self._region,
+            "kernel_size": len(self._convolution_kernel),
+            "has_scipy": HAS_SCIPY,
+        }
+
+
+class SpacetimeCausalInferenceEngine:
+    def __init__(
+        self,
+        config: IndustrialMetaverseConfig,
+        logger: Optional[logging.Logger] = None,
+    ):
+        self.config = config
+        self.logger = logger or logging.getLogger("Metaverse.SpacetimeCausal")
+        
+        self._spacetime_encoder = SpacetimeLatentEncoder(config, logger)
+        self._timestamp_aligner = CausalTimestampAligner(config, logger)
+        self._baseline_generator = GeographicBaselineGenerator(config, logger)
+        
+        self._aligned_series: Dict[str, AlignedTimeSeries] = {}
+        self._lock = threading.Lock()
+    
+    def process_energy_data(
+        self,
+        data: EnergyConsumptionData,
+        device_id: str,
+    ) -> Tuple[EnergyConsumptionData, CausalTimestampReport, Optional[SpacetimeLatentVars]]:
+        if self.config.causal_timestamp_alignment:
+            data, report = self._timestamp_aligner.align_energy_data(data, device_id)
+        else:
+            report = self._create_dummy_report(data, device_id)
+        
+        if self.config.spacetime_latent_enabled:
+            data = self._spacetime_encoder.inject_into_energy_data(data)
+        
+        return data, report, data.spacetime_latent
+    
+    def process_load_data(
+        self,
+        data: EquipmentLoadData,
+        device_id: str,
+    ) -> Tuple[EquipmentLoadData, CausalTimestampReport, Optional[SpacetimeLatentVars]]:
+        if self.config.causal_timestamp_alignment:
+            data, report = self._timestamp_aligner.align_load_data(data, device_id)
+        else:
+            report = self._create_dummy_report(data, device_id)
+        
+        if self.config.spacetime_latent_enabled:
+            data = self._spacetime_encoder.inject_into_load_data(data)
+        
+        return data, report, data.spacetime_latent
+    
+    def process_status_data(
+        self,
+        data: EquipmentStatusData,
+        device_id: str,
+    ) -> Tuple[EquipmentStatusData, CausalTimestampReport, Optional[SpacetimeLatentVars]]:
+        if self.config.causal_timestamp_alignment:
+            data, report = self._timestamp_aligner.align_status_data(data, device_id)
+        else:
+            report = self._create_dummy_report(data, device_id)
+        
+        if self.config.spacetime_latent_enabled:
+            data = self._spacetime_encoder.inject_into_status_data(data)
+        
+        return data, report, data.spacetime_latent
+    
+    def _create_dummy_report(
+        self,
+        data: Union[EnergyConsumptionData, EquipmentLoadData, EquipmentStatusData],
+        device_id: str,
+    ) -> CausalTimestampReport:
+        return CausalTimestampReport(
+            device_id=device_id,
+            virtual_timestamp_us=data.timestamp_us,
+            physical_timestamp_us=data.timestamp_us,
+            time_delta_us=0,
+            causal_order_valid=True,
+            causal_constraint="none",
+            violation_severity=0.0,
+            corrective_action="no_correction_needed",
+            report_time_us=int(time.time() * 1_000_000),
+        )
+    
+    def generate_geographic_baseline(
+        self,
+        baseline_type: str = "energy",
+    ) -> DynamicGeographicBaseline:
+        return self._baseline_generator.generate_baseline(baseline_type)
+    
+    def encode_spacetime(
+        self,
+        timestamp_seconds: Optional[float] = None,
+    ) -> SpacetimeLatentVars:
+        return self._spacetime_encoder.encode(timestamp_seconds)
+    
+    def align_timestamp(
+        self,
+        physical_timestamp_us: int,
+        device_id: str,
+    ) -> Tuple[int, CausalTimestampReport]:
+        return self._timestamp_aligner.align(
+            physical_timestamp_us=physical_timestamp_us,
+            device_id=device_id,
+        )
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        return {
+            "spacetime_encoding_enabled": self.config.spacetime_latent_enabled,
+            "causal_alignment_enabled": self.config.causal_timestamp_alignment,
+            "geographic_baseline_enabled": self.config.geographic_baseline_enabled,
+            "alignment_stats": self._timestamp_aligner.get_alignment_statistics(),
+            "baseline_stats": self._baseline_generator.get_statistics(),
+        }
 
 
 class BaseMetaverseAdapter(ABC):
@@ -261,6 +1080,9 @@ class BaseMetaverseAdapter(ABC):
     def is_connected(self) -> bool:
         return self._connected
     
+    def _get_current_timestamp_us(self) -> int:
+        return int(time.time() * 1_000_000)
+    
     def _create_energy_data(
         self,
         device_id: str,
@@ -270,13 +1092,19 @@ class BaseMetaverseAdapter(ABC):
         voltage: float = 380.0,
         current: float = 0.0,
         energy_consumed: float = 0.0,
+        timestamp_us: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> EnergyConsumptionData:
+        if timestamp_us is None:
+            timestamp_us = self._get_current_timestamp_us()
+        
+        timestamp_seconds = timestamp_us / 1_000_000.0
         apparent_power = np.sqrt(active_power**2 + reactive_power**2)
         power_factor = active_power / apparent_power if apparent_power > 0 else 1.0
         
         return EnergyConsumptionData(
-            timestamp=time.time(),
+            timestamp=timestamp_seconds,
+            timestamp_us=timestamp_us,
             device_id=device_id,
             device_name=device_name,
             active_power=active_power,
@@ -288,6 +1116,7 @@ class BaseMetaverseAdapter(ABC):
             energy_consumed_kwh=energy_consumed,
             cumulative_energy_kwh=energy_consumed,
             peak_demand_kw=active_power / 1000.0,
+            spacetime_latent=None,
             metadata=metadata or {},
         )
     
@@ -299,10 +1128,17 @@ class BaseMetaverseAdapter(ABC):
         memory_util: float = 0.0,
         gpu_util: float = 0.0,
         queue_length: int = 0,
+        timestamp_us: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> EquipmentLoadData:
+        if timestamp_us is None:
+            timestamp_us = self._get_current_timestamp_us()
+        
+        timestamp_seconds = timestamp_us / 1_000_000.0
+        
         return EquipmentLoadData(
-            timestamp=time.time(),
+            timestamp=timestamp_seconds,
+            timestamp_us=timestamp_us,
             device_id=device_id,
             device_name=device_name,
             cpu_utilization=cpu_util,
@@ -315,6 +1151,7 @@ class BaseMetaverseAdapter(ABC):
             queue_length=queue_length,
             task_count=queue_length * 2,
             processing_rate=100.0,
+            spacetime_latent=None,
             metadata=metadata or {},
         )
     
@@ -327,10 +1164,17 @@ class BaseMetaverseAdapter(ABC):
         vibration: float = 0.0,
         failure_prob: float = 0.0,
         rul: float = 1000.0,
+        timestamp_us: Optional[int] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> EquipmentStatusData:
+        if timestamp_us is None:
+            timestamp_us = self._get_current_timestamp_us()
+        
+        timestamp_seconds = timestamp_us / 1_000_000.0
+        
         return EquipmentStatusData(
-            timestamp=time.time(),
+            timestamp=timestamp_seconds,
+            timestamp_us=timestamp_us,
             device_id=device_id,
             device_name=device_name,
             health_status=health,
@@ -343,6 +1187,7 @@ class BaseMetaverseAdapter(ABC):
             last_maintenance_date=time.time() - 86400 * 30,
             predicted_failure_probability=failure_prob,
             remaining_useful_life=rul,
+            spacetime_latent=None,
             metadata=metadata or {},
         )
 
@@ -394,6 +1239,8 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                 "质检中心_004", "能源管理_005", "调度中心_006",
             ],
         }
+        
+        self._current_simulated_date = datetime.strptime(config.reference_date, "%Y-%m-%d")
     
     def connect(self) -> bool:
         self._running = True
@@ -412,15 +1259,22 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
         while self._running:
             self._step_count += 1
             
-            hour = datetime.now().hour
+            now = datetime.now()
+            hour = now.hour
+            day_of_week = now.weekday()
+            
             is_work_hour = 8 <= hour < 18
             is_peak_hour = (8 <= hour < 12) or (18 <= hour < 22)
+            is_friday = day_of_week == 4
             
             work_factor = 1.0 if is_work_hour else 0.3
             peak_factor = 1.5 if is_peak_hour else 1.0
             
+            friday_boost = 1.08 if is_friday and is_peak_hour else 1.0
+            
             for i, device_name in enumerate(device_names[:3]):
                 device_id = f"device_{i+1:03d}"
+                current_ts_us = self._get_current_timestamp_us()
                 
                 energy_trend = np.sin(self._step_count * 0.01 + i) * 0.2
                 energy_noise = np.random.normal(0, 0.1)
@@ -428,6 +1282,7 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                     self._base_energy_consumption 
                     * work_factor 
                     * peak_factor 
+                    * friday_boost
                     * (1 + energy_trend + energy_noise)
                 )
                 
@@ -439,6 +1294,7 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                     voltage=380.0 + np.random.normal(0, 5.0),
                     current=active_power / 380.0 * np.sqrt(3) + np.random.normal(0, 1.0),
                     energy_consumed=active_power * 0.000278,
+                    timestamp_us=current_ts_us,
                 )
                 
                 with self._lock:
@@ -449,6 +1305,7 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                 cpu_util = (
                     self._base_cpu_utilization 
                     * work_factor 
+                    * friday_boost
                     * (1 + cpu_trend + cpu_noise)
                 )
                 cpu_util = max(0, min(100, cpu_util))
@@ -460,6 +1317,7 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                     memory_util=50 + np.random.normal(0, 10),
                     gpu_util=20 + np.random.normal(0, 5) if i == 0 else 0,
                     queue_length=int(np.random.poisson(5 * work_factor)),
+                    timestamp_us=current_ts_us + 1,
                 )
                 
                 with self._lock:
@@ -494,6 +1352,7 @@ class MockChangchunMetaverseAdapter(BaseMetaverseAdapter):
                     vibration=vibration,
                     failure_prob=min(1.0, failure_prob),
                     rul=rul,
+                    timestamp_us=current_ts_us + 2,
                 )
                 
                 with self._lock:
@@ -545,6 +1404,8 @@ class DataSynchronizer:
         self.config = config
         self.logger = logger or logging.getLogger("Metaverse.Synchronizer")
         
+        self._spacetime_engine = SpacetimeCausalInferenceEngine(config, logger)
+        
         self._energy_history: deque = deque(maxlen=config.data_buffer_size)
         self._load_history: deque = deque(maxlen=config.data_buffer_size)
         self._status_history: deque = deque(maxlen=config.data_buffer_size)
@@ -553,8 +1414,21 @@ class DataSynchronizer:
         self._load_statistics: Dict[str, Dict[str, float]] = {}
         
         self._anomalies: List[Dict[str, Any]] = []
+        self._alignment_reports: deque = deque(maxlen=1000)
+        
+        self._geographic_baseline: Optional[DynamicGeographicBaseline] = None
+        if config.geographic_baseline_enabled:
+            self._geographic_baseline = self._spacetime_engine.generate_geographic_baseline("energy")
     
     def sync_energy_data(self, data: EnergyConsumptionData):
+        data, report, latent = self._spacetime_engine.process_energy_data(
+            data,
+            data.device_id,
+        )
+        
+        if report.violation_severity > 0:
+            self._alignment_reports.append(report)
+        
         self._energy_history.append(data)
         
         device_id = data.device_id
@@ -580,12 +1454,40 @@ class DataSynchronizer:
                 stats["mean"] = np.mean(values)
                 stats["std"] = np.std(values) + 1e-6
         
+        if self.config.geographic_baseline_enabled and self._geographic_baseline and latent:
+            hour_idx = min(max(0, latent.hour_of_day), 23)
+            baseline_val = self._geographic_baseline.baseline_values[hour_idx] * 10000
+            
+            deviation_ratio = data.active_power / baseline_val if baseline_val > 0 else 1.0
+            
+            if deviation_ratio > 1.3 or deviation_ratio < 0.7:
+                anomaly = {
+                    "timestamp": time.time(),
+                    "timestamp_us": data.timestamp_us,
+                    "category": "energy_geographic_anomaly",
+                    "device_id": device_id,
+                    "value": data.active_power,
+                    "baseline": baseline_val,
+                    "deviation_ratio": deviation_ratio,
+                    "hour_of_day": latent.hour_of_day,
+                    "is_friday": latent.is_friday,
+                    "is_evening_peak": latent.is_evening_peak,
+                    "severity": "warning" if abs(deviation_ratio - 1) > 0.5 else "info",
+                }
+                self._anomalies.append(anomaly)
+                self.logger.warning(
+                    f"Geographic baseline anomaly for {device_id}: "
+                    f"value={data.active_power:.1f}, baseline={baseline_val:.1f}, "
+                    f"ratio={deviation_ratio:.2f}"
+                )
+        
         if self.config.anomaly_detection_enabled and stats["count"] > 20:
             z_score = abs(data.active_power - stats["mean"]) / stats["std"]
             if z_score > self.config.anomaly_threshold_std:
                 anomaly = {
                     "timestamp": time.time(),
-                    "category": "energy",
+                    "timestamp_us": data.timestamp_us,
+                    "category": "energy_statistical_anomaly",
                     "device_id": device_id,
                     "value": data.active_power,
                     "mean": stats["mean"],
@@ -597,6 +1499,14 @@ class DataSynchronizer:
                 self.logger.warning(f"Energy anomaly detected for {device_id}: z_score={z_score:.2f}")
     
     def sync_load_data(self, data: EquipmentLoadData):
+        data, report, latent = self._spacetime_engine.process_load_data(
+            data,
+            data.device_id,
+        )
+        
+        if report.violation_severity > 0:
+            self._alignment_reports.append(report)
+        
         self._load_history.append(data)
         
         device_id = data.device_id
@@ -613,6 +1523,14 @@ class DataSynchronizer:
         stats["count"] += 1
     
     def sync_status_data(self, data: EquipmentStatusData):
+        data, report, latent = self._spacetime_engine.process_status_data(
+            data,
+            data.device_id,
+        )
+        
+        if report.violation_severity > 0:
+            self._alignment_reports.append(report)
+        
         self._status_history.append(data)
         
         if data.health_status in [EquipmentHealth.WARNING, EquipmentHealth.CRITICAL]:
@@ -622,6 +1540,12 @@ class DataSynchronizer:
                 f"failure_prob={data.predicted_failure_probability:.4f}"
             )
     
+    def get_spacetime_engine(self) -> SpacetimeCausalInferenceEngine:
+        return self._spacetime_engine
+    
+    def get_geographic_baseline(self) -> Optional[DynamicGeographicBaseline]:
+        return self._geographic_baseline
+    
     def get_energy_statistics(self, device_id: Optional[str] = None) -> Dict[str, Any]:
         if device_id:
             return self._energy_statistics.get(device_id, {})
@@ -630,10 +1554,18 @@ class DataSynchronizer:
             "total_devices": len(self._energy_statistics),
             "total_readings": sum(s["count"] for s in self._energy_statistics.values()),
             "devices": self._energy_statistics.copy(),
+            "spacetime_causal_enabled": self.config.spacetime_latent_enabled,
+            "causal_alignment_enabled": self.config.causal_timestamp_alignment,
         }
         return summary
     
-    def get_latest_energy_data(self, device_id: Optional[str] = None) -> Optional[Union[EnergyConsumptionData, List[EnergyConsumptionData]]]:
+    def get_alignment_statistics(self) -> Dict[str, Any]:
+        return self._spacetime_engine.get_statistics()
+    
+    def get_latest_energy_data(
+        self,
+        device_id: Optional[str] = None,
+    ) -> Optional[Union[EnergyConsumptionData, List[EnergyConsumptionData]]]:
         if not self._energy_history:
             return None
         
@@ -643,7 +1575,10 @@ class DataSynchronizer:
         
         return list(self._energy_history)[-10:]
     
-    def get_latest_load_data(self, device_id: Optional[str] = None) -> Optional[Union[EquipmentLoadData, List[EquipmentLoadData]]]:
+    def get_latest_load_data(
+        self,
+        device_id: Optional[str] = None,
+    ) -> Optional[Union[EquipmentLoadData, List[EquipmentLoadData]]]:
         if not self._load_history:
             return None
         
@@ -653,7 +1588,10 @@ class DataSynchronizer:
         
         return list(self._load_history)[-10:]
     
-    def get_latest_status_data(self, device_id: Optional[str] = None) -> Optional[Union[EquipmentStatusData, List[EquipmentStatusData]]]:
+    def get_latest_status_data(
+        self,
+        device_id: Optional[str] = None,
+    ) -> Optional[Union[EquipmentStatusData, List[EquipmentStatusData]]]:
         if not self._status_history:
             return None
         
@@ -668,6 +1606,9 @@ class DataSynchronizer:
         if clear:
             self._anomalies.clear()
         return anomalies
+    
+    def encode_current_spacetime(self) -> SpacetimeLatentVars:
+        return self._spacetime_engine.encode_spacetime()
 
 
 class EquipmentFailurePredictor:
@@ -679,6 +1620,8 @@ class EquipmentFailurePredictor:
         self.config = config
         self.logger = logger or logging.getLogger("Metaverse.FailurePredictor")
         
+        self._spacetime_engine = SpacetimeCausalInferenceEngine(config, logger)
+        
         self._device_models: Dict[str, Dict[str, Any]] = {}
         self._prediction_history: deque = deque(maxlen=1000)
         
@@ -688,6 +1631,18 @@ class EquipmentFailurePredictor:
             "cpu_util_high": 95.0,
             "queue_length_high": 100,
         }
+        
+        self._spacetime_weight_factors = {
+            "friday_evening_factor": 1.25,
+            "peak_hour_factor": 1.15,
+            "weekday_factor": 1.05,
+            "seasonal_factor": 1.1,
+            "grid_correlation_factor": 1.2,
+        }
+        
+        self._geographic_baseline: Optional[DynamicGeographicBaseline] = None
+        if config.geographic_baseline_enabled:
+            self._geographic_baseline = self._spacetime_engine.generate_geographic_baseline("status")
     
     def register_device(self, device_id: str, device_type: str = "general"):
         self._device_models[device_id] = {
@@ -697,6 +1652,7 @@ class EquipmentFailurePredictor:
             "baseline_vibration": 0.1,
             "failure_count": 0,
             "warning_count": 0,
+            "spacetime_context": {},
         }
         self.logger.info(f"Device registered for failure prediction: {device_id}")
     
@@ -706,31 +1662,67 @@ class EquipmentFailurePredictor:
         status_data: EquipmentStatusData,
         energy_data: Optional[EnergyConsumptionData] = None,
         load_data: Optional[EquipmentLoadData] = None,
+        spacetime_latent: Optional[SpacetimeLatentVars] = None,
     ) -> Dict[str, Any]:
         if device_id not in self._device_models:
             self.register_device(device_id)
         
         model = self._device_models[device_id]
         
-        feature_vector = self._extract_features(status_data, energy_data, load_data)
+        if spacetime_latent is None and self.config.spacetime_latent_enabled:
+            if status_data.spacetime_latent:
+                spacetime_latent = status_data.spacetime_latent
+            else:
+                spacetime_latent = self._spacetime_engine.encode_spacetime(
+                    timestamp_seconds=status_data.timestamp,
+                )
         
-        failure_probability = self._calculate_failure_probability(feature_vector, model)
+        feature_vector = self._extract_features(
+            status_data,
+            energy_data,
+            load_data,
+            spacetime_latent,
+        )
         
-        rul = self._estimate_remaining_useful_life(feature_vector, model, status_data)
+        failure_probability = self._calculate_failure_probability(
+            feature_vector,
+            model,
+            spacetime_latent,
+        )
+        
+        rul = self._estimate_remaining_useful_life(
+            feature_vector,
+            model,
+            status_data,
+            spacetime_latent,
+        )
         
         risk_level = self._assess_risk(failure_probability, rul)
         
         prediction = {
             "timestamp": time.time(),
+            "timestamp_us": status_data.timestamp_us,
             "device_id": device_id,
             "failure_probability": failure_probability,
             "remaining_useful_life_hours": rul,
             "risk_level": risk_level,
             "features": feature_vector,
-            "recommendations": self._generate_recommendations(failure_probability, rul, feature_vector),
+            "spacetime_context": self._extract_spacetime_context(spacetime_latent),
+            "recommendations": self._generate_recommendations(
+                failure_probability,
+                rul,
+                feature_vector,
+                spacetime_latent,
+            ),
         }
         
         self._prediction_history.append(prediction)
+        
+        model["training_data"].append({
+            "features": feature_vector,
+            "prediction": failure_probability,
+            "timestamp": time.time(),
+        })
         
         return prediction
     
@@ -739,6 +1731,7 @@ class EquipmentFailurePredictor:
         status_data: EquipmentStatusData,
         energy_data: Optional[EnergyConsumptionData],
         load_data: Optional[EquipmentLoadData],
+        spacetime_latent: Optional[SpacetimeLatentVars],
     ) -> Dict[str, float]:
         features = {
             "temperature": status_data.temperature,
@@ -762,12 +1755,25 @@ class EquipmentFailurePredictor:
                 "queue_length": load_data.queue_length,
             })
         
+        if spacetime_latent:
+            features.update({
+                "spacetime_hour": spacetime_latent.hour_of_day,
+                "spacetime_day_of_week": spacetime_latent.day_of_week,
+                "spacetime_is_friday": 1.0 if spacetime_latent.is_friday else 0.0,
+                "spacetime_is_evening_peak": 1.0 if spacetime_latent.is_evening_peak else 0.0,
+                "spacetime_is_morning_peak": 1.0 if spacetime_latent.is_morning_peak else 0.0,
+                "spacetime_grid_stability": spacetime_latent.grid_stability,
+                "spacetime_climate_factor": spacetime_latent.climate_factor,
+                "spacetime_seasonal_factor": spacetime_latent.seasonal_factor,
+            })
+        
         return features
     
     def _calculate_failure_probability(
         self,
         features: Dict[str, float],
         model: Dict[str, Any],
+        spacetime_latent: Optional[SpacetimeLatentVars],
     ) -> float:
         prob = 0.0
         
@@ -793,6 +1799,17 @@ class EquipmentFailurePredictor:
         hours = features.get("operating_hours", 0)
         prob += min(hours / 100000.0, 0.1)
         
+        if spacetime_latent:
+            if spacetime_latent.is_friday and spacetime_latent.is_evening_peak:
+                prob *= self._spacetime_weight_factors["friday_evening_factor"]
+            elif spacetime_latent.is_evening_peak or spacetime_latent.is_morning_peak:
+                prob *= self._spacetime_weight_factors["peak_hour_factor"]
+            
+            if spacetime_latent.is_weekday:
+                prob *= self._spacetime_weight_factors["weekday_factor"]
+            
+            prob *= spacetime_latent.seasonal_factor
+        
         return min(1.0, prob)
     
     def _estimate_remaining_useful_life(
@@ -800,6 +1817,7 @@ class EquipmentFailurePredictor:
         features: Dict[str, float],
         model: Dict[str, Any],
         status_data: EquipmentStatusData,
+        spacetime_latent: Optional[SpacetimeLatentVars],
     ) -> float:
         base_rul = 1000.0
         
@@ -814,6 +1832,12 @@ class EquipmentFailurePredictor:
         warnings = features.get("warning_count", 0)
         base_rul *= max(0.1, 1.0 - warnings * 0.1)
         
+        if spacetime_latent:
+            if spacetime_latent.is_friday and spacetime_latent.is_evening_peak:
+                base_rul *= 0.9
+            
+            base_rul *= spacetime_latent.grid_stability
+        
         return max(0.1, base_rul)
     
     def _assess_risk(self, failure_prob: float, rul: float) -> str:
@@ -826,11 +1850,34 @@ class EquipmentFailurePredictor:
         else:
             return "low"
     
+    def _extract_spacetime_context(
+        self,
+        spacetime_latent: Optional[SpacetimeLatentVars],
+    ) -> Dict[str, Any]:
+        if spacetime_latent is None:
+            return {"context_available": False}
+        
+        return {
+            "context_available": True,
+            "hour_of_day": spacetime_latent.hour_of_day,
+            "day_of_week": spacetime_latent.day_of_week,
+            "is_friday": spacetime_latent.is_friday,
+            "is_evening_peak": spacetime_latent.is_evening_peak,
+            "is_morning_peak": spacetime_latent.is_morning_peak,
+            "is_weekday": spacetime_latent.is_weekday,
+            "location": spacetime_latent.location,
+            "region_code": spacetime_latent.region_code,
+            "climate_factor": spacetime_latent.climate_factor,
+            "grid_stability": spacetime_latent.grid_stability,
+            "seasonal_factor": spacetime_latent.seasonal_factor,
+        }
+    
     def _generate_recommendations(
         self,
         failure_prob: float,
         rul: float,
         features: Dict[str, float],
+        spacetime_latent: Optional[SpacetimeLatentVars],
     ) -> List[str]:
         recommendations = []
         
@@ -853,6 +1900,9 @@ class EquipmentFailurePredictor:
         if cpu > 90:
             recommendations.append(f"CPU负载过高 ({cpu:.1f}%)，建议减负或扩容")
         
+        if spacetime_latent and spacetime_latent.is_friday and spacetime_latent.is_evening_peak:
+            recommendations.append("周五晚高峰时段，电网负载较高，建议避免非紧急维护")
+        
         if not recommendations:
             recommendations.append("设备运行正常，继续监控")
         
@@ -872,6 +1922,7 @@ class EquipmentFailurePredictor:
             "avg_remaining_life": np.mean(ruls) if ruls else 0.0,
             "min_remaining_life": np.min(ruls) if ruls else 0.0,
             "devices": list(self._device_models.keys()),
+            "spacetime_encoding_enabled": self.config.spacetime_latent_enabled,
         }
 
 
@@ -884,12 +1935,18 @@ class PricePeakPredictor:
         self.config = config
         self.logger = logger or logging.getLogger("Metaverse.PricePeakPredictor")
         
+        self._spacetime_engine = SpacetimeCausalInferenceEngine(config, logger)
+        
         self._price_history: deque = deque(maxlen=10000)
         self._peak_events: List[Dict[str, Any]] = []
         
         self._peak_threshold_factor = 1.5
         self._baseline_price = 0.45
         self._peak_price_multiplier = 2.0
+        
+        self._geographic_baseline: Optional[DynamicGeographicBaseline] = None
+        if config.geographic_baseline_enabled:
+            self._geographic_baseline = self._spacetime_engine.generate_geographic_baseline("energy")
     
     def record_price(self, price: float, timestamp: Optional[float] = None):
         if timestamp is None:
@@ -897,6 +1954,7 @@ class PricePeakPredictor:
         
         self._price_history.append({
             "timestamp": timestamp,
+            "timestamp_us": int(timestamp * 1_000_000),
             "price": price,
         })
         
@@ -907,6 +1965,7 @@ class PricePeakPredictor:
             if price > baseline * self._peak_threshold_factor:
                 peak_event = {
                     "timestamp": timestamp,
+                    "timestamp_us": int(timestamp * 1_000_000),
                     "price": price,
                     "baseline": baseline,
                     "ratio": price / baseline,
@@ -926,6 +1985,7 @@ class PricePeakPredictor:
         current_hour = now.hour
         
         is_weekday = now.weekday() < 5
+        is_friday = now.weekday() == 4
         
         peak_windows = [
             {"start": 8, "end": 12, "probability": 0.9, "description": "早高峰"},
@@ -957,18 +2017,33 @@ class PricePeakPredictor:
                 peak["probability"] *= 0.6
                 peak["description"] += " (周末，概率降低)"
         
-        recommendation = self._generate_recommendation(upcoming_peaks)
+        if is_friday:
+            for peak in upcoming_peaks:
+                if peak["description"].startswith("晚高峰"):
+                    peak["probability"] = min(1.0, peak["probability"] * 1.2)
+                    peak["description"] += " (周五，负载更高)"
+                    peak["friday_peak_amplitude"] = 0.15
+        
+        recommendation = self._generate_recommendation(upcoming_peaks, is_friday)
+        
+        spacetime_context = self._spacetime_engine.encode_spacetime()
         
         return {
             "prediction_time": now.isoformat(),
             "current_hour": current_hour,
             "is_weekday": is_weekday,
+            "is_friday": is_friday,
             "horizon_minutes": horizon_minutes,
             "upcoming_peaks": upcoming_peaks,
             "has_upcoming_peak": len(upcoming_peaks) > 0,
             "baseline_price": self._baseline_price,
             "peak_price_multiplier": self._peak_price_multiplier,
             "recommendation": recommendation,
+            "spacetime_context": {
+                "grid_stability": spacetime_context.grid_stability,
+                "climate_factor": spacetime_context.climate_factor,
+                "seasonal_factor": spacetime_context.seasonal_factor,
+            },
         }
     
     def _predict_peak_duration(self, timestamp: float) -> int:
@@ -982,29 +2057,40 @@ class PricePeakPredictor:
         else:
             return 60
     
-    def _generate_recommendation(self, upcoming_peaks: List[Dict]) -> str:
+    def _generate_recommendation(
+        self,
+        upcoming_peaks: List[Dict],
+        is_friday: bool,
+    ) -> str:
         if not upcoming_peaks:
-            return "当前及近期无电价峰值，适合执行计算任务"
+            base_msg = "当前及近期无电价峰值，适合执行计算任务"
+            if is_friday:
+                base_msg += " (周五时段，建议确认任务优先级)"
+            return base_msg
         
         active_peaks = [p for p in upcoming_peaks if p.get("is_active")]
         
         if active_peaks:
             peak = active_peaks[0]
+            friday_note = " (周五晚高峰，电网负载较高)" if "friday_peak_amplitude" in peak else ""
             return (
-                f"当前处于电价峰值时段 ({peak['description']})，"
+                f"当前处于电价峰值时段 ({peak['description']}){friday_note}，"
                 f"预计还将持续 {peak['minutes_remaining']} 分钟。"
                 f"建议延迟非紧急任务至谷时段执行。"
             )
         
         next_peak = upcoming_peaks[0]
+        friday_note = " (周五晚高峰，负载将更高)" if "friday_peak_amplitude" in next_peak else ""
+        
         if next_peak["minutes_to_start"] < 30:
             return (
-                f"电价峰值即将来临（{next_peak['description']}，{next_peak['minutes_to_start']}分钟后开始）。"
+                f"电价峰值即将来临（{next_peak['description']}{friday_note}，"
+                f"{next_peak['minutes_to_start']}分钟后开始）。"
                 f"建议尽快完成当前任务，或延迟至谷时段。"
             )
         else:
             return (
-                f"电价峰值预计在 {next_peak['minutes_to_start']} 分钟后到来（{next_peak['description']}）。"
+                f"电价峰值预计在 {next_peak['minutes_to_start']} 分钟后到来（{next_peak['description']}{friday_note}）。"
                 f"当前电价相对较低，适合执行计算密集型任务。"
             )
     
@@ -1022,6 +2108,7 @@ class PricePeakPredictor:
             "min_price": np.min(prices),
             "max_price": np.max(prices),
             "price_std": np.std(prices),
+            "geographic_baseline_available": self._geographic_baseline is not None,
         }
 
 
@@ -1034,7 +2121,7 @@ class IndustrialMetaverseManager:
         self.config = config or IndustrialMetaverseConfig()
         self.logger = logger or logging.getLogger("Metaverse.Manager")
         
-        self._adapters: Dict[str, MetaverseAdapterProtocol] = {}
+        self._adapters: Dict[str, Any] = {}
         
         self._synchronizer = DataSynchronizer(self.config, self.logger)
         self._failure_predictor = EquipmentFailurePredictor(self.config, self.logger)
@@ -1047,7 +2134,7 @@ class IndustrialMetaverseManager:
         self._last_update_time: float = 0
         self._update_count: int = 0
     
-    def register_adapter(self, adapter: MetaverseAdapterProtocol, adapter_id: str):
+    def register_adapter(self, adapter: Any, adapter_id: str):
         self._adapters[adapter_id] = adapter
         self.logger.info(f"Metaverse adapter registered: {adapter_id}")
     
@@ -1160,6 +2247,7 @@ class IndustrialMetaverseManager:
         if energy_data_list or load_data_list or status_data_list:
             return {
                 "timestamp": time.time(),
+                "timestamp_us": int(time.time() * 1_000_000),
                 "energy_data": energy_data_list,
                 "load_data": load_data_list,
                 "status_data": status_data_list,
@@ -1188,6 +2276,9 @@ class IndustrialMetaverseManager:
     
     def get_energy_statistics(self, device_id: Optional[str] = None) -> Dict[str, Any]:
         return self._synchronizer.get_energy_statistics(device_id)
+    
+    def get_alignment_statistics(self) -> Dict[str, Any]:
+        return self._synchronizer.get_alignment_statistics()
     
     def predict_equipment_failure(
         self,
@@ -1220,14 +2311,27 @@ class IndustrialMetaverseManager:
     def get_anomalies(self, clear: bool = False) -> List[Dict[str, Any]]:
         return self._synchronizer.get_anomalies(clear)
     
+    def get_spacetime_engine(self):
+        return self._synchronizer.get_spacetime_engine()
+    
+    def get_geographic_baseline(self, baseline_type: str = "energy"):
+        if self._synchronizer._geographic_baseline:
+            return self._synchronizer._geographic_baseline
+        
+        spacetime_engine = self.get_spacetime_engine()
+        return spacetime_engine.generate_geographic_baseline(baseline_type)
+    
     def get_statistics(self) -> Dict[str, Any]:
         return {
             "update_count": self._update_count,
             "last_update_time": self._last_update_time,
             "connected_adapters": len(self._adapters),
             "energy_statistics": self._synchronizer.get_energy_statistics(),
+            "alignment_statistics": self._synchronizer.get_alignment_statistics(),
             "failure_prediction_stats": self._failure_predictor.get_prediction_statistics(),
             "price_stats": self._price_predictor.get_price_statistics(),
+            "spacetime_causal_enabled": self.config.spacetime_latent_enabled,
+            "geographic_baseline_enabled": self.config.geographic_baseline_enabled,
         }
     
     def is_connected(self) -> bool:
@@ -1243,15 +2347,25 @@ __all__ = [
     'DataCategory',
     'EquipmentHealth',
     'AlertSeverity',
+    'CausalConstraint',
+    'SpacetimeLatentVars',
+    'AlignedTimeSeries',
+    'DynamicGeographicBaseline',
+    'CausalTimestampReport',
     'EnergyConsumptionData',
     'EquipmentLoadData',
     'EquipmentStatusData',
     'IndustrialMetaverseConfig',
     'BaseMetaverseAdapter',
     'MockChangchunMetaverseAdapter',
+    'SpacetimeLatentEncoder',
+    'CausalTimestampAligner',
+    'GeographicBaselineGenerator',
+    'SpacetimeCausalInferenceEngine',
     'DataSynchronizer',
     'EquipmentFailurePredictor',
     'PricePeakPredictor',
     'IndustrialMetaverseManager',
     'HAS_INDUSTRIAL_METAVERSE',
+    'HAS_SCIPY',
 ]
