@@ -365,8 +365,6 @@ class SpacetimeLatentEncoder:
     WORK_START = 8
     WORK_END = 18
     
-    FRIDAY_DAY_OF_WEEK = 4
-    
     def __init__(
         self,
         config: IndustrialMetaverseConfig,
@@ -395,7 +393,7 @@ class SpacetimeLatentEncoder:
         hour_of_day = dt.hour
         day_of_week = dt.weekday()
         is_weekday = day_of_week < 5
-        is_friday = day_of_week == self.FRIDAY_DAY_OF_WEEK
+        is_friday = day_of_week == 4
         
         is_morning_peak = self.MORNING_PEAK_START <= hour_of_day < self.MORNING_PEAK_END
         is_evening_peak = self.EVENING_PEAK_START <= hour_of_day < self.EVENING_PEAK_END
@@ -782,6 +780,7 @@ class GeographicBaselineGenerator:
         self,
         baseline_type: str = "energy",
         reference_date: Optional[str] = None,
+        spacetime_latent: Optional[SpacetimeLatentVars] = None,
     ) -> DynamicGeographicBaseline:
         cache_key = f"{baseline_type}_{reference_date or self.config.reference_date}"
         
@@ -792,9 +791,13 @@ class GeographicBaselineGenerator:
         ref_date = reference_date or self.config.reference_date
         dt = datetime.strptime(ref_date, "%Y-%m-%d")
         
-        hour_of_day = dt.hour
-        day_of_week = dt.weekday()
-        is_friday = day_of_week == 4
+        if spacetime_latent is not None:
+            is_friday = spacetime_latent.is_friday
+            seasonal_adjustment = spacetime_latent.seasonal_factor
+        else:
+            day_of_week = dt.weekday()
+            is_friday = day_of_week == 4
+            seasonal_adjustment = self._calculate_seasonal_adjustment(dt.month)
         
         base_load = self.CHANGCHUN_HISTORICAL_GRID_LOAD.copy()
         
@@ -805,7 +808,6 @@ class GeographicBaselineGenerator:
         elif baseline_type == "status":
             base_load = base_load * 0.70
         
-        seasonal_adjustment = self._calculate_seasonal_adjustment(dt.month)
         base_load = base_load * seasonal_adjustment
         
         friday_peak_amplitude = 0.0
@@ -1013,8 +1015,14 @@ class SpacetimeCausalInferenceEngine:
     def generate_geographic_baseline(
         self,
         baseline_type: str = "energy",
+        timestamp_seconds: Optional[float] = None,
     ) -> DynamicGeographicBaseline:
-        return self._baseline_generator.generate_baseline(baseline_type)
+        spacetime_latent = self._latent_encoder.encode(timestamp_seconds)
+        return self._baseline_generator.generate_baseline(
+            baseline_type, 
+            reference_date=spacetime_latent.date,
+            spacetime_latent=spacetime_latent
+        )
     
     def encode_spacetime(
         self,
@@ -1981,11 +1989,11 @@ class PricePeakPredictor:
         if horizon_minutes is None:
             horizon_minutes = self.config.prediction_horizon_minutes
         
-        now = datetime.now()
-        current_hour = now.hour
+        spacetime_latent = self._spacetime_engine.encode_spacetime()
         
-        is_weekday = now.weekday() < 5
-        is_friday = now.weekday() == 4
+        current_hour = spacetime_latent.hour_of_day
+        is_weekday = spacetime_latent.is_weekday
+        is_friday = spacetime_latent.is_friday
         
         peak_windows = [
             {"start": 8, "end": 12, "probability": 0.9, "description": "早高峰"},
@@ -2026,10 +2034,10 @@ class PricePeakPredictor:
         
         recommendation = self._generate_recommendation(upcoming_peaks, is_friday)
         
-        spacetime_context = self._spacetime_engine.encode_spacetime()
+        prediction_dt = datetime.fromtimestamp(spacetime_latent.timestamp_us / 1_000_000.0)
         
         return {
-            "prediction_time": now.isoformat(),
+            "prediction_time": prediction_dt.isoformat(),
             "current_hour": current_hour,
             "is_weekday": is_weekday,
             "is_friday": is_friday,
@@ -2040,9 +2048,9 @@ class PricePeakPredictor:
             "peak_price_multiplier": self._peak_price_multiplier,
             "recommendation": recommendation,
             "spacetime_context": {
-                "grid_stability": spacetime_context.grid_stability,
-                "climate_factor": spacetime_context.climate_factor,
-                "seasonal_factor": spacetime_context.seasonal_factor,
+                "grid_stability": spacetime_latent.grid_stability,
+                "climate_factor": spacetime_latent.climate_factor,
+                "seasonal_factor": spacetime_latent.seasonal_factor,
             },
         }
     
