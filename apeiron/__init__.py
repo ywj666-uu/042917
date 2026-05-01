@@ -9,6 +9,10 @@ from .core.config import (
     HQASConfig,
     EEEDataConfig,
     RLOrchestrationConfig,
+    IndustrialMetaverseConfig,
+    MADDPGConfig,
+    IndustryType,
+    TrainingPhase,
 )
 
 from .rl_optimizer.engine import RLOptimizationEngine, ActiveSolver, RLSolution, TrainingStats
@@ -240,6 +244,46 @@ try:
 except ImportError:
     HAS_RL_ORCHESTRATION = False
 
+try:
+    from .industrial_metaverse import (
+        IndustryType as IndustryTypeEnum,
+        DataCategory,
+        EquipmentHealth,
+        AlertSeverity,
+        EnergyConsumptionData,
+        EquipmentLoadData,
+        EquipmentStatusData,
+        IndustrialMetaverseConfig as IndustrialMetaverseModuleConfig,
+        BaseMetaverseAdapter,
+        MockChangchunMetaverseAdapter,
+        DataSynchronizer,
+        EquipmentFailurePredictor,
+        PricePeakPredictor,
+        IndustrialMetaverseManager,
+        HAS_INDUSTRIAL_METAVERSE,
+    )
+    HAS_INDUSTRIAL_METAVERSE = True
+except ImportError:
+    HAS_INDUSTRIAL_METAVERSE = False
+
+try:
+    from .maddpg_orchestration import (
+        AgentType,
+        TrainingPhase as TrainingPhaseEnum,
+        AgentObservation,
+        AgentAction,
+        AgentReward,
+        WhatIfScenario,
+        MADDPGAgent,
+        WhatIfAnalyzer,
+        MADDPGOrchestrationEngine,
+        HAS_TORCH,
+        HAS_MADDPG,
+    )
+    HAS_MADDPG_ORCHESTRATION = True
+except ImportError:
+    HAS_MADDPG_ORCHESTRATION = False
+
 __all__ = [
     'ApeironEngine',
     'Configuration',
@@ -251,6 +295,10 @@ __all__ = [
     'HQASConfig',
     'EEEDataConfig',
     'RLOrchestrationConfig',
+    'IndustrialMetaverseConfig',
+    'MADDPGConfig',
+    'IndustryType',
+    'TrainingPhase',
     'ExecutionResult',
     'RLOptimizationEngine',
     'ActiveSolver',
@@ -444,4 +492,38 @@ if HAS_RL_ORCHESTRATION:
         'HAS_STABLE_BASELINES',
     ])
 
-__version__ = '1.4.0'
+if HAS_INDUSTRIAL_METAVERSE:
+    __all__.extend([
+        'IndustryType',
+        'DataCategory',
+        'EquipmentHealth',
+        'AlertSeverity',
+        'EnergyConsumptionData',
+        'EquipmentLoadData',
+        'EquipmentStatusData',
+        'IndustrialMetaverseConfig',
+        'BaseMetaverseAdapter',
+        'MockChangchunMetaverseAdapter',
+        'DataSynchronizer',
+        'EquipmentFailurePredictor',
+        'PricePeakPredictor',
+        'IndustrialMetaverseManager',
+        'HAS_INDUSTRIAL_METAVERSE',
+    ])
+
+if HAS_MADDPG_ORCHESTRATION:
+    __all__.extend([
+        'AgentType',
+        'TrainingPhase',
+        'AgentObservation',
+        'AgentAction',
+        'AgentReward',
+        'WhatIfScenario',
+        'MADDPGAgent',
+        'WhatIfAnalyzer',
+        'MADDPGOrchestrationEngine',
+        'HAS_TORCH',
+        'HAS_MADDPG',
+    ])
+
+__version__ = '1.5.0'

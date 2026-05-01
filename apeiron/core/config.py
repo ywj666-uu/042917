@@ -2,8 +2,25 @@ import json
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, Optional, List
 from copy import deepcopy
+from enum import Enum
 
 from ..rl_optimizer.config import RLOptimizerConfig
+
+
+class IndustryType(str, Enum):
+    AUTOMOTIVE = "automotive"
+    RAILWAY = "railway"
+    OPTOELECTRONIC = "optoelectronic"
+    BIOMEDICAL = "biomedical"
+    AGRICULTURE = "agriculture"
+    GENERAL = "general"
+
+
+class TrainingPhase(str, Enum):
+    EXPLORATION = "exploration"
+    COMPETITION = "competition"
+    COOPERATION = "cooperation"
+    DEPLOYMENT = "deployment"
 
 try:
     from ..pinn.config import (
@@ -67,6 +84,94 @@ class RLOrchestrationConfig:
     
     auto_save_path: Optional[str] = None
     auto_load_path: Optional[str] = None
+    
+    logging_enabled: bool = True
+    verbose: int = 1
+
+
+@dataclass
+class IndustrialMetaverseConfig:
+    enabled: bool = True
+    
+    platform_name: str = "changchun_industrial_metaverse"
+    region: str = "changchun"
+    industry_type: IndustryType = IndustryType.AUTOMOTIVE
+    
+    update_interval_ms: float = 1000.0
+    data_buffer_size: int = 10000
+    enable_real_time_sync: bool = True
+    enable_prediction: bool = True
+    
+    mqtt_broker: Optional[str] = None
+    mqtt_port: int = 1883
+    mqtt_topic_prefix: str = "industrial/"
+    mqtt_username: Optional[str] = None
+    mqtt_password: Optional[str] = None
+    
+    opcua_endpoint: Optional[str] = None
+    opcua_username: Optional[str] = None
+    opcua_password: Optional[str] = None
+    
+    http_api_endpoint: Optional[str] = None
+    http_api_token: Optional[str] = None
+    
+    websocket_endpoint: Optional[str] = None
+    
+    energy_monitoring_enabled: bool = True
+    load_monitoring_enabled: bool = True
+    equipment_health_enabled: bool = True
+    environment_monitoring_enabled: bool = True
+    
+    anomaly_detection_enabled: bool = True
+    anomaly_threshold_std: float = 3.0
+    
+    prediction_horizon_minutes: int = 60
+    failure_prediction_enabled: bool = True
+    price_peak_prediction_enabled: bool = True
+    
+    use_mock_adapter: bool = True
+    
+    logging_enabled: bool = True
+    persist_to_disk: bool = False
+    persistence_path: str = "./industrial_metaverse_data"
+
+
+@dataclass
+class MADDPGConfig:
+    enabled: bool = True
+    
+    num_agents: int = 3
+    obs_dim_per_agent: int = 64
+    action_dim_per_agent: int = 16
+    global_obs_dim: int = 128
+    
+    initial_training_phase: TrainingPhase = TrainingPhase.EXPLORATION
+    
+    lr_actor: float = 1e-4
+    lr_critic: float = 1e-3
+    gamma: float = 0.99
+    tau: float = 0.005
+    batch_size: int = 256
+    buffer_size: int = 100000
+    
+    hidden_dims_actor: List[int] = field(default_factory=lambda: [256, 128, 64])
+    hidden_dims_critic: List[int] = field(default_factory=lambda: [512, 256, 128])
+    action_scale: float = 1.0
+    
+    exploration_noise_std: float = 0.1
+    exploration_decay: float = 0.9995
+    
+    enable_adversarial_training: bool = True
+    adversarial_intensity: float = 0.3
+    
+    enable_what_if_analysis: bool = True
+    what_if_horizon_minutes: int = 60
+    
+    auto_save_interval: int = 1000
+    auto_save_path: Optional[str] = None
+    auto_load_path: Optional[str] = None
+    
+    use_heuristic_fallback: bool = True
     
     logging_enabled: bool = True
     verbose: int = 1
@@ -296,6 +401,9 @@ class Configuration:
     eee_data: EEEDataConfig = field(default_factory=EEEDataConfig)
     rl_orchestration: RLOrchestrationConfig = field(default_factory=RLOrchestrationConfig)
     
+    industrial_metaverse: IndustrialMetaverseConfig = field(default_factory=IndustrialMetaverseConfig)
+    maddpg: MADDPGConfig = field(default_factory=MADDPGConfig)
+    
     random_seed: int = 42
     verbose: bool = True
     log_level: str = "INFO"
@@ -341,6 +449,16 @@ class Configuration:
         eee_data = EEEDataConfig(**config_dict.get("eee_data", {}))
         rl_orchestration = RLOrchestrationConfig(**config_dict.get("rl_orchestration", {}))
         
+        industrial_metaverse_dict = config_dict.get("industrial_metaverse", {})
+        if "industry_type" in industrial_metaverse_dict and isinstance(industrial_metaverse_dict["industry_type"], str):
+            industrial_metaverse_dict["industry_type"] = IndustryType(industrial_metaverse_dict["industry_type"])
+        industrial_metaverse = IndustrialMetaverseConfig(**industrial_metaverse_dict)
+        
+        maddpg_dict = config_dict.get("maddpg", {})
+        if "initial_training_phase" in maddpg_dict and isinstance(maddpg_dict["initial_training_phase"], str):
+            maddpg_dict["initial_training_phase"] = TrainingPhase(maddpg_dict["initial_training_phase"])
+        maddpg = MADDPGConfig(**maddpg_dict)
+        
         return cls(
             feature_distillation=feature_distillation,
             topology=topology,
@@ -359,6 +477,8 @@ class Configuration:
             hqas=hqas,
             eee_data=eee_data,
             rl_orchestration=rl_orchestration,
+            industrial_metaverse=industrial_metaverse,
+            maddpg=maddpg,
             random_seed=config_dict.get("random_seed", 42),
             verbose=config_dict.get("verbose", True),
             log_level=config_dict.get("log_level", "INFO")
